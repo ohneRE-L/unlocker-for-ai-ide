@@ -6,13 +6,14 @@ mod desktop {
         collections::VecDeque,
         io,
         path::PathBuf,
-        sync::{Arc, mpsc},
+        sync::{Arc, atomic::Ordering, mpsc},
         thread,
+        time::Duration,
     };
 
     use antigravity_route::{
         config::{Config, split_http_proxy, split_proxy_auth},
-        relay::Reporter,
+        relay::{RelayStats, Reporter},
         session::{self, ClientProfile, LaunchOptions},
         system_proxy,
     };
@@ -78,6 +79,7 @@ mod desktop {
         status: &'static str,
         status_color: Color32,
         journal: VecDeque<String>,
+        stats: Arc<RelayStats>,
         worker: Option<Worker>,
         sender: mpsc::Sender<Update>,
         receiver: mpsc::Receiver<Update>,
@@ -105,6 +107,7 @@ mod desktop {
                 status: "Готов к запуску",
                 status_color: GREEN,
                 journal: VecDeque::new(),
+                stats: Arc::new(RelayStats::default()),
                 worker: None,
                 sender,
                 receiver,
@@ -125,6 +128,7 @@ mod desktop {
                         .join("\n");
                     app.check_host = config.check_host.clone();
                     app.windows_proxy = config.system_proxy;
+                    app.client = ClientProfile::parse_cli(&config.client).unwrap_or_default();
                     app.config = Some(config);
                 }
                 Err(error) => app.show_error(format!("Не удалось прочитать routes.json. {error}")),
@@ -152,6 +156,7 @@ mod desktop {
                 .collect();
             config.check_host = self.check_host.trim().to_owned();
             config.system_proxy = self.windows_proxy;
+            config.client = self.client.cli_name().to_owned();
             config.with_routes(&self.routes)
         }
 
@@ -180,6 +185,7 @@ mod desktop {
             };
             if matches!(operation, Operation::Launch | Operation::Check | Operation::Demo) {
                 self.journal.clear();
+                self.stats = Arc::new(RelayStats::default());
             }
             self.status = match operation {
                 Operation::Launch => "Запускаю клиент",
@@ -194,6 +200,7 @@ mod desktop {
             let ctx = ctx.clone();
             let client = self.client;
             let windows_proxy = self.windows_proxy;
+            let stats = Arc::clone(&self.stats);
             let app_override =
                 (!self.app_path.trim().is_empty()).then(|| PathBuf::from(self.app_path.trim()));
             let thread = thread::spawn(move || {
@@ -209,6 +216,7 @@ mod desktop {
                     client,
                     app_override,
                     windows_proxy,
+                    stats,
                     report,
                     cancel,
                 );
@@ -467,6 +475,7 @@ mod desktop {
 
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Клиент:").color(MUTED));
+                        let prev_client = self.client;
                         egui::ComboBox::from_id_salt("client_profile")
                             .selected_text(self.client.label())
                             .show_ui(ui, |ui| {
@@ -474,6 +483,17 @@ mod desktop {
                                     ui.selectable_value(&mut self.client, profile, profile.label());
                                 }
                             });
+                        if self.client != prev_client
+                            && let (Some(config), Some(path)) =
+                                (self.config.as_mut(), self.config_path.as_ref())
+                        {
+                            config.client = self.client.cli_name().to_owned();
+                            if let Err(error) = config.save(path) {
+                                self.show_error(format!(
+                                    "Не удалось сохранить routes.json. {error}"
+                                ));
+                            }
+                        }
                         ui.add_space(8.0);
                         if ui
                             .checkbox(
@@ -640,6 +660,16 @@ mod desktop {
                     if !self.journal.is_empty() {
                         badge(ui, &format!("{}", self.journal.len()), DIM);
                     }
+                    let active = self.stats.active.load(Ordering::Relaxed);
+                    let total = self.stats.total.load(Ordering::Relaxed);
+                    let bytes = self.stats.bytes.load(Ordering::Relaxed);
+                    if total > 0 || active > 0 {
+                        badge(
+                            ui,
+                            &format!("Активно: {active} · {}", format_bytes(bytes)),
+                            BLUE,
+                        );
+                    }
                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(!self.journal.is_empty(), Button::new("Очистить"))
@@ -719,6 +749,9 @@ mod desktop {
     impl eframe::App for Desktop {
         fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
             self.poll_worker();
+            if self.worker.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
             if ctx.input(|input| input.viewport().close_requested()) && self.worker.is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.closing = true;
@@ -859,12 +892,23 @@ mod desktop {
         }
     }
 
+    fn format_bytes(bytes: u64) -> String {
+        if bytes >= 1024 * 1024 {
+            format!("{:.1} МБ", bytes as f64 / (1024.0 * 1024.0))
+        } else if bytes >= 1024 {
+            format!("{:.1} КБ", bytes as f64 / 1024.0)
+        } else {
+            format!("{bytes} Б")
+        }
+    }
+
     fn run_operation(
         operation: Operation,
         config: Arc<Config>,
         client: ClientProfile,
         app: Option<PathBuf>,
         windows_proxy: bool,
+        stats: Arc<RelayStats>,
         report: Reporter,
         cancel: oneshot::Receiver<()>,
     ) -> Result<(), String> {
@@ -884,6 +928,7 @@ mod desktop {
                         backend_proxy: true,
                         system_proxy: windows_proxy,
                         demo: matches!(operation, Operation::Demo),
+                        stats: Some(stats),
                     };
                     session::launch(config, options, report, stop)
                         .await

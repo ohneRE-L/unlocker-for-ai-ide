@@ -7,10 +7,11 @@
 ## Возможности
 
 - **Типы маршрутов (до 8 в окне и `routes.json`):** `direct`, HTTP CONNECT (`host:port`, `user:pass@host:port`, `http://user:pass@host:port`) и SOCKS5 (`socks5://host:port`, `socks5://user:pass@host:port` по RFC 1928/1929) с маскировкой паролей в логах (`***@host:port`).
-- **Профили клиентов:** `Antigravity App`, `Antigravity IDE`, `VS Code`, `Cursor`, `Windsurf`, `Codex CLI`, `Claude Code` и `Claude Desktop` (автопоиск под Windows, macOS и Linux, флаг `--client app|ide|vscode|cursor|windsurf|codex|claude|claude-desktop`).
+- **Маски доменов и прямой пропуск:** `hosts` поддерживает маски вида `*.googleapis.com`, `*.openai.com`, `*.anthropic.com`, `*.googleusercontent.com`. Домены вне `hosts` (плагины, `npm`, `mcp.*`) пропускаются напрямую (`DIRECT`) без `403` даже при выключенном системном прокси.
+- **Профили клиентов:** `Antigravity App`, `Antigravity IDE`, `VS Code`, `Cursor`, `Windsurf`, `Codex CLI`, `Claude Code` и `Claude Desktop` (выбор сохраняется в `routes.json`, автопоиск под Windows, macOS и Linux, флаг `--client`).
 - **Быстрое переключение:** после ошибки или тайм-аута маршрут временно пропускается на 30 секунд; если недоступны все, пробуются снова по порядку.
-- **Диагностика и обслуживание:** `check` (DNS + каждый маршрут отдельно с HTTP-кодом и мс), `flush-dns` (`ipconfig /flushdns`), `check-update` (релизы GitHub) и автозапуск Windows (`HKCU\...\Run`).
-- **Окно (`antigravity-route-ui.exe`):** динамический список до 8 маршрутов (`+ Добавить`, `↑`/`↓`, `×`, `Скрыть/Показать`), цветные бейджи типа, выбор клиента, автозапуск, сохранение в `routes.json`, цветная моноширинная консоль журнала.
+- **Диагностика и обслуживание:** `check` (DNS + каждый маршрут отдельно с HTTP-кодом, задержкой в мс и внешним IP через `api.ipify.org`), `flush-dns`, `check-update` и автозапуск Windows.
+- **Окно (`antigravity-route-ui.exe`):** динамический список до 8 маршрутов (`+ Добавить`, `↑`/`↓`, `×`, `Скрыть/Показать`), цветные бейджи типа, сохранение `client` и `system_proxy`, счётчик активных соединений и трафика, цветная моноширинная консоль журнала.
 
 Подробная схема и описание компонентов: [Архитектура.md](Архитектура.md).
 

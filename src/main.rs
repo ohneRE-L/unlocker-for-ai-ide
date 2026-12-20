@@ -132,6 +132,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     backend_proxy,
                     system_proxy,
                     demo,
+                    stats: None,
                 },
                 report,
                 async {

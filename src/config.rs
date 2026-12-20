@@ -54,6 +54,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_client() -> String {
+    "app".to_owned()
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -62,6 +66,8 @@ pub struct Config {
     pub timeout_seconds: u64,
     #[serde(default = "default_true")]
     pub system_proxy: bool,
+    #[serde(default = "default_client")]
+    pub client: String,
     pub routes: Vec<Route>,
 }
 
@@ -111,11 +117,15 @@ impl Config {
         self.hosts = self
             .hosts
             .iter()
-            .map(|host| hostname(host).ok_or_else(|| invalid("Укажите в hosts точные DNS-имена.")))
+            .map(|host| {
+                host_pattern(host).ok_or_else(|| {
+                    invalid("Укажите в hosts точные DNS-имена или маски вида *.googleapis.com.")
+                })
+            })
             .collect::<Result<_, _>>()?;
         self.check_host = hostname(&self.check_host)
-            .filter(|host| self.hosts.contains(host))
-            .ok_or_else(|| invalid("Имя check_host должно входить в hosts."))?;
+            .filter(|host| host_matches(host, &self.hosts))
+            .ok_or_else(|| invalid("Имя check_host должно входить в hosts (или подходить под маску)."))?;
         if !(1..=60).contains(&self.timeout_seconds) {
             return Err(invalid("Укажите timeout_seconds от 1 до 60."));
         }
@@ -219,10 +229,30 @@ pub fn hostname(name: &str) -> Option<String> {
     valid.then(|| name.to_ascii_lowercase())
 }
 
+pub fn host_pattern(pattern: &str) -> Option<String> {
+    let trimmed = pattern.trim();
+    if let Some(base) = trimmed.strip_prefix("*.") {
+        hostname(base).map(|base| format!("*.{base}"))
+    } else {
+        hostname(trimmed)
+    }
+}
+
+pub fn host_matches(host: &str, patterns: &BTreeSet<String>) -> bool {
+    if patterns.contains(host) {
+        return true;
+    }
+    patterns.iter().any(|pattern| {
+        pattern
+            .strip_prefix("*.")
+            .is_some_and(|base| host.len() > base.len() && host.ends_with(base) && host.as_bytes()[host.len() - base.len() - 1] == b'.')
+    })
+}
+
 pub fn connect_target(authority: &str, hosts: &BTreeSet<String>) -> Option<String> {
     let (host, port) = authority.rsplit_once(':')?;
     let host = hostname(host)?;
-    (port == "443" && host.parse::<IpAddr>().is_err() && hosts.contains(&host)).then_some(host)
+    (port == "443" && host.parse::<IpAddr>().is_err() && host_matches(&host, hosts)).then_some(host)
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -241,7 +271,11 @@ mod tests {
             connect_target("www.googleapis.com:443", &config.hosts).as_deref(),
             Some("www.googleapis.com")
         );
-        assert!(connect_target("unconfigured.googleapis.com:443", &config.hosts).is_none());
+        assert_eq!(
+            connect_target("jetski-webchannel.googleapis.com:443", &config.hosts).as_deref(),
+            Some("jetski-webchannel.googleapis.com")
+        );
+        assert!(connect_target("unconfigured.example.com:443", &config.hosts).is_none());
     }
 
     #[test]
@@ -334,5 +368,24 @@ mod tests {
             split_proxy_auth(address),
             Some(("127.0.0.1:1080", Some(("bob", "s3cr3t"))))
         );
+    }
+
+    #[test]
+    fn wildcard_hosts_match_subdomains_only() {
+        let hosts = BTreeSet::from(["*.googleapis.com".to_owned(), "antigravity.google".to_owned()]);
+        assert_eq!(
+            connect_target("jetski-webchannel.googleapis.com:443", &hosts).as_deref(),
+            Some("jetski-webchannel.googleapis.com")
+        );
+        assert_eq!(
+            connect_target("a.b.googleapis.com:443", &hosts).as_deref(),
+            Some("a.b.googleapis.com")
+        );
+        assert_eq!(
+            connect_target("antigravity.google:443", &hosts).as_deref(),
+            Some("antigravity.google")
+        );
+        assert!(connect_target("evilgoogleapis.com:443", &hosts).is_none());
+        assert!(connect_target("googleapis.com:443", &hosts).is_none());
     }
 }

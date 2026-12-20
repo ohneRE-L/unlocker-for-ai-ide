@@ -16,7 +16,7 @@ use tokio::{
 
 use crate::{
     config::{Config, Route, split_http_proxy, split_proxy_auth},
-    relay::{self, Reporter},
+    relay::{self, RelayStats, Reporter},
 };
 
 const GITHUB_RELEASE_API: &str =
@@ -60,6 +60,19 @@ impl ClientProfile {
         }
     }
 
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Ide => "ide",
+            Self::VsCode => "vscode",
+            Self::Cursor => "cursor",
+            Self::Windsurf => "windsurf",
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::ClaudeDesktop => "claude-desktop",
+        }
+    }
+
     pub fn is_cli(self) -> bool {
         matches!(self, Self::Codex | Self::Claude)
     }
@@ -89,6 +102,7 @@ pub struct LaunchOptions {
     pub backend_proxy: bool,
     pub system_proxy: bool,
     pub demo: bool,
+    pub stats: Option<Arc<RelayStats>>,
 }
 
 pub async fn launch(
@@ -103,7 +117,9 @@ pub async fn launch(
         backend_proxy,
         system_proxy,
         demo,
+        stats,
     } = options;
+    let stats = stats.unwrap_or_default();
     let app = app.or_else(|| find_client(client)).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -173,7 +189,7 @@ pub async fn launch(
     }
 
     let result = tokio::select! {
-        result = relay::serve(listener, config, system_proxy, report.clone()) => result,
+        result = relay::serve_with_stats(listener, config, system_proxy, stats, report.clone()) => result,
         _ = stop => {
             report("Локальный прокси остановлен. Перезапустите Antigravity для обычного режима.".into());
             Ok(())
@@ -261,10 +277,13 @@ pub async fn check(
         let label = route.safe_label();
         let started = tokio::time::Instant::now();
         match probe_via_relay(Arc::new(single), host).await {
-            Ok(status) => {
+            Ok((status, ip)) => {
                 working += 1;
+                let ip_note = ip
+                    .map(|ip| format!(" · IP: {ip}"))
+                    .unwrap_or_default();
                 report(format!(
-                    "Проверка маршрута {} ({label}): HTTP {status}, {} мс",
+                    "Проверка маршрута {} ({label}): HTTP {status}, {} мс{ip_note}",
                     index + 1,
                     started.elapsed().as_millis()
                 ));
@@ -286,9 +305,14 @@ pub async fn check(
 }
 
 async fn probe_via_relay(
-    config: Arc<Config>,
+    mut config: Arc<Config>,
     host: &str,
-) -> Result<u16, Box<dyn std::error::Error>> {
+) -> Result<(u16, Option<String>), Box<dyn std::error::Error>> {
+    // Allow api.ipify.org inside the probe relay to show the exit IP for each route.
+    let mut cfg = (*config).clone();
+    cfg.hosts.insert("api.ipify.org".to_owned());
+    config = Arc::new(cfg);
+
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let address = listener.local_addr()?;
     check_proxy_loop(address, &config)?;
@@ -298,13 +322,25 @@ async fn probe_via_relay(
         .redirect(reqwest::redirect::Policy::none())
         .timeout(config.route_timeout() + Duration::from_secs(6))
         .build()?;
-    let request = client.head(format!("https://{host}/")).send();
+    let request = async {
+        let status = client.head(format!("https://{host}/")).send().await?.status().as_u16();
+        let ip = match client.get("https://api.ipify.org/").send().await {
+            Ok(resp) if resp.status().is_success() => resp
+                .text()
+                .await
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty() && s.len() <= 64),
+            _ => None,
+        };
+        Ok::<_, Box<dyn std::error::Error>>((status, ip))
+    };
     tokio::select! {
         result = relay::serve(listener, config, false, Arc::new(|_| {})) => {
             result?;
             Err(io::Error::other("локальный прокси завершился раньше ответа").into())
         }
-        response = request => Ok(response?.status().as_u16()),
+        res = request => res,
     }
 }
 

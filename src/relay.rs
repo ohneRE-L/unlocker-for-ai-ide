@@ -1,7 +1,10 @@
 use std::{
     io,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -20,6 +23,21 @@ const MAX_CONNECTIONS: usize = 64;
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 
 pub type Reporter = Arc<dyn Fn(String) + Send + Sync>;
+
+#[derive(Default)]
+pub struct RelayStats {
+    pub active: AtomicUsize,
+    pub total: AtomicU64,
+    pub bytes: AtomicU64,
+}
+
+struct ActiveGuard(Arc<RelayStats>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 struct RouteHealth {
     cooldown_until: Mutex<Vec<Option<Instant>>>,
@@ -70,6 +88,16 @@ pub async fn serve(
     system_mode: bool,
     report: Reporter,
 ) -> io::Result<()> {
+    serve_with_stats(listener, config, system_mode, Arc::new(RelayStats::default()), report).await
+}
+
+pub async fn serve_with_stats(
+    listener: TcpListener,
+    config: Arc<Config>,
+    system_mode: bool,
+    stats: Arc<RelayStats>,
+    report: Reporter,
+) -> io::Result<()> {
     let local_address = listener.local_addr()?;
     let pac = Arc::new(pac_script(local_address, &config));
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
@@ -82,10 +110,11 @@ pub async fn serve(
         let config = Arc::clone(&config);
         let pac = Arc::clone(&pac);
         let health = Arc::clone(&health);
+        let stats = Arc::clone(&stats);
         let report = Arc::clone(&report);
         tokio::spawn(async move {
             let _slot = slot;
-            let _ = handle(client, &pac, &config, &health, system_mode, &report).await;
+            let _ = handle(client, &pac, &config, &health, &stats, system_mode, &report).await;
         });
     }
 }
@@ -99,7 +128,15 @@ pub fn pac_script(address: SocketAddr, config: &Config) -> String {
   var hosts = {hosts};
   host = host.toLowerCase().replace(/\.$/, "");
   for (var i = 0; i < hosts.length; i++) {{
-    if (hosts[i] === host) return "PROXY {address}";
+    var p = hosts[i];
+    if (p.slice(0, 2) === "*.") {{
+      var suffix = p.slice(1);
+      if (host.length > suffix.length && host.slice(host.length - suffix.length) === suffix) {{
+        return "PROXY {address}";
+      }}
+    }} else if (p === host) {{
+      return "PROXY {address}";
+    }}
   }}
   return "DIRECT";
 }}"#
@@ -111,6 +148,7 @@ async fn handle(
     pac: &str,
     config: &Config,
     health: &RouteHealth,
+    stats: &Arc<RelayStats>,
     system_mode: bool,
     report: &Reporter,
 ) -> io::Result<()> {
@@ -149,7 +187,11 @@ async fn handle(
             client
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await?;
-            copy_bidirectional(&mut client, &mut upstream).await?;
+            stats.active.fetch_add(1, Ordering::Relaxed);
+            stats.total.fetch_add(1, Ordering::Relaxed);
+            let _guard = ActiveGuard(Arc::clone(stats));
+            let (tx, rx) = copy_bidirectional(&mut client, &mut upstream).await?;
+            stats.bytes.fetch_add(tx + rx, Ordering::Relaxed);
             Ok(())
         }
         _ => reply(&mut client, "405 Method Not Allowed", "text/plain; charset=utf-8", "").await,
@@ -541,6 +583,7 @@ mod tests {
             check_host: "antigravity.google".to_owned(),
             timeout_seconds: 2,
             system_proxy: false,
+            client: "app".to_owned(),
             routes: vec![Route::Direct],
         });
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -557,6 +600,21 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 403 Forbidden"));
         assert!(response.contains("Content-Type: text/plain; charset=utf-8"));
         server.abort();
+    }
+
+    #[test]
+    fn pac_script_includes_wildcard_matching() {
+        let config = Config {
+            hosts: BTreeSet::from(["*.googleapis.com".to_owned(), "antigravity.google".to_owned()]),
+            check_host: "antigravity.google".to_owned(),
+            timeout_seconds: 5,
+            system_proxy: false,
+            client: "app".to_owned(),
+            routes: vec![Route::Direct],
+        };
+        let script = pac_script("127.0.0.1:8080".parse().unwrap(), &config);
+        assert!(script.contains("*.googleapis.com"));
+        assert!(script.contains("p.slice(0, 2) === \"*.\""));
     }
 
     #[tokio::test]
@@ -594,6 +652,7 @@ mod tests {
             check_host: "antigravity.google".to_owned(),
             timeout_seconds: 2,
             system_proxy: false,
+            client: "app".to_owned(),
             routes: vec![
                 Route::HttpProxy {
                     address: primary_addr.to_string(),
