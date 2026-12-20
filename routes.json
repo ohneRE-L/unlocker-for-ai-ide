@@ -9,6 +9,8 @@
     "aicode.googleapis.com",
     "businessaicode.googleapis.com",
     "generativelanguage.googleapis.com",
+    "lh3.googleusercontent.com",
+    "play.googleapis.com",
     "antigravity-hub-auto-updater-974169037036.us-central1.run.app"
   ],
   "check_host": "antigravity.google",
