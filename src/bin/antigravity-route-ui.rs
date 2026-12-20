@@ -11,7 +11,7 @@ mod desktop {
     };
 
     use antigravity_route::{
-        config::Config,
+        config::{Config, split_http_proxy},
         relay::Reporter,
         session::{self, LaunchOptions},
         system_proxy,
@@ -22,14 +22,19 @@ mod desktop {
     };
     use tokio::sync::oneshot;
 
-    const BACKGROUND: Color32 = Color32::from_rgb(16, 23, 36);
-    const PANEL: Color32 = Color32::from_rgb(25, 35, 53);
-    const BORDER: Color32 = Color32::from_rgb(56, 71, 94);
-    const TEXT: Color32 = Color32::from_rgb(238, 243, 251);
-    const MUTED: Color32 = Color32::from_rgb(177, 192, 214);
-    const BLUE: Color32 = Color32::from_rgb(104, 173, 255);
-    const GREEN: Color32 = Color32::from_rgb(125, 225, 175);
-    const RED: Color32 = Color32::from_rgb(255, 164, 167);
+    const BACKGROUND: Color32 = Color32::from_rgb(15, 20, 29);
+    const PANEL: Color32 = Color32::from_rgb(22, 29, 42);
+    const PANEL_ALT: Color32 = Color32::from_rgb(17, 23, 34);
+    const BORDER: Color32 = Color32::from_rgb(38, 50, 68);
+    const BORDER_STRONG: Color32 = Color32::from_rgb(56, 73, 99);
+    const TEXT: Color32 = Color32::from_rgb(238, 242, 247);
+    const MUTED: Color32 = Color32::from_rgb(154, 168, 190);
+    const DIM: Color32 = Color32::from_rgb(110, 126, 150);
+    const BLUE: Color32 = Color32::from_rgb(78, 161, 255);
+    const BLUE_DARK: Color32 = Color32::from_rgb(8, 22, 41);
+    const GREEN: Color32 = Color32::from_rgb(62, 213, 152);
+    const AMBER: Color32 = Color32::from_rgb(245, 183, 73);
+    const RED: Color32 = Color32::from_rgb(248, 113, 113);
 
     #[derive(Clone, Copy)]
     enum Operation {
@@ -61,6 +66,7 @@ mod desktop {
         config_path: Option<PathBuf>,
         primary: String,
         backup: String,
+        hide_passwords: bool,
         timeout_input: String,
         app_path: String,
         hosts_text: String,
@@ -86,6 +92,7 @@ mod desktop {
                     .map(|path| path.with_file_name("routes.json")),
                 primary: String::new(),
                 backup: String::new(),
+                hide_passwords: false,
                 timeout_input: "5".to_owned(),
                 app_path: String::new(),
                 hosts_text: String::new(),
@@ -141,6 +148,14 @@ mod desktop {
             config.with_route_fields(&self.primary, &self.backup)
         }
 
+        fn host_count(&self) -> usize {
+            self.hosts_text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .count()
+        }
+
         fn start(&mut self, ctx: &Context, operation: Operation) {
             let Some(base_config) = self.config.clone() else {
                 return;
@@ -160,7 +175,7 @@ mod desktop {
             self.status = match operation {
                 Operation::Launch => "Запускаю Antigravity",
                 Operation::Check => "Проверяю маршруты",
-                Operation::Demo => "Готовлю тест отказа",
+                Operation::Demo => "Тест отказа",
             };
             self.status_color = BLUE;
             let (stop, cancel) = oneshot::channel();
@@ -196,8 +211,8 @@ mod desktop {
         fn stop(&mut self) {
             if let Some(worker) = &mut self.worker {
                 worker.request_stop();
-                self.status = "Останавливаю прокси";
-                self.status_color = BLUE;
+                self.status = "Останавливаю";
+                self.status_color = AMBER;
             }
         }
 
@@ -216,7 +231,7 @@ mod desktop {
             match updated.save(&path) {
                 Ok(()) => {
                     self.config = Some(updated);
-                    self.status = "Маршруты сохранены";
+                    self.status = "Сохранено";
                     self.status_color = GREEN;
                     self.log(format!("Сохранено в {}", path.display()));
                 }
@@ -228,9 +243,9 @@ mod desktop {
             match system_proxy::recover() {
                 Ok(restored) => {
                     self.status = if restored {
-                        "Прокси Windows восстановлен"
+                        "Прокси восстановлен"
                     } else {
-                        "Восстанавливать нечего"
+                        "Настройки чисты"
                     };
                     self.status_color = GREEN;
                     self.log(if restored {
@@ -264,7 +279,7 @@ mod desktop {
                         }
                         match result {
                             Ok(()) => {
-                                self.status = "Завершено";
+                                self.status = "Готово";
                                 self.status_color = GREEN;
                             }
                             Err(error) => self.show_error(error),
@@ -287,135 +302,233 @@ mod desktop {
             self.journal.push_back(line);
         }
 
-        fn dashboard(&mut self, ctx: &Context, ui: &mut Ui) {
-            let busy = self.worker.is_some();
-            let can_start = !busy && self.config.is_some();
+        fn header(&self, ui: &mut Ui) {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Antigravity Route").size(30.0).strong());
-                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (dot, _) =
-                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot.center(), 4.0, self.status_color);
-                    ui.label(RichText::new(self.status).color(self.status_color));
-                });
-            });
-            ui.label(RichText::new("Основной и резервный прокси для Antigravity").color(MUTED));
-            ui.add_space(16.0);
-
-            card().show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("Маршруты").size(19.0).strong());
-                ui.add_space(6.0);
-                ui.add_enabled_ui(!busy, |ui| {
-                    ui.columns(2, |cols| {
-                        route_field(
-                            &mut cols[0],
-                            "Основной",
-                            &mut self.primary,
-                            "user:pass@host:port, socks5://host:port или direct",
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Antigravity Route")
+                                .size(26.0)
+                                .strong()
+                                .color(TEXT),
                         );
-                        route_field(
-                            &mut cols[1],
-                            "Резервный",
-                            &mut self.backup,
-                            "user:pass@host:port, socks5://host:port или direct",
-                        );
+                        badge(ui, concat!("v", env!("CARGO_PKG_VERSION")), DIM);
                     });
                     ui.label(
-                        RichText::new(
-                            "Поддерживаются HTTP-прокси (host:port или user:pass@host:port), SOCKS5 (socks5://host:port) и direct.",
-                        )
-                        .color(MUTED),
+                        RichText::new("Локальная маршрутизация HTTPS с резервированием")
+                            .size(13.0)
+                            .color(MUTED),
                     );
-                    ui.add_space(6.0);
-                    egui::CollapsingHeader::new("Дополнительные настройки").show(ui, |ui| {
-                        ui.columns(2, |cols| {
-                            route_field(
-                                &mut cols[0],
-                                "Тайм-аут попытки (сек)",
-                                &mut self.timeout_input,
-                                "1–60",
-                            );
-                            route_field(
-                                &mut cols[1],
-                                "Проверочный домен (check_host)",
-                                &mut self.check_host,
-                                "antigravity.google",
-                            );
-                        });
-                        route_field(
-                            ui,
-                            "Путь к Antigravity.exe (пусто — автопоиск)",
-                            &mut self.app_path,
-                            "C:\\...\\Antigravity.exe",
-                        );
-                        let label = ui.label(RichText::new("Разрешённые домены (hosts)").strong());
-                        ui.add(
-                            TextEdit::multiline(&mut self.hosts_text)
-                                .desired_rows(4)
-                                .desired_width(ui.available_width()),
-                        )
-                        .labelled_by(label.id);
+                });
+                ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                    status_pill(ui, self.status, self.status_color);
+                });
+            });
+        }
+
+        fn routes_card(&mut self, ui: &mut Ui, busy: bool, can_start: bool) {
+            card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Маршруты").size(17.0).strong().color(TEXT));
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!busy, Button::new("Сохранить"))
+                            .on_hover_text("Записать настройки в routes.json")
+                            .clicked()
+                        {
+                            self.save_routes();
+                        }
+                        if ui
+                            .add_enabled(!busy, Button::new("⇄ Поменять"))
+                            .on_hover_text("Поменять местами основной и резервный маршруты")
+                            .clicked()
+                        {
+                            std::mem::swap(&mut self.primary, &mut self.backup);
+                        }
+                        let mask_label = if self.hide_passwords {
+                            "Показать"
+                        } else {
+                            "Скрыть"
+                        };
+                        if ui
+                            .add(Button::new(mask_label))
+                            .on_hover_text("Скрыть или показать содержимое полей маршрутов")
+                            .clicked()
+                        {
+                            self.hide_passwords = !self.hide_passwords;
+                        }
                     });
+                });
+                ui.add_space(8.0);
+
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.columns(2, |cols| {
+                        route_box(
+                            &mut cols[0],
+                            "Основной маршрут",
+                            &mut self.primary,
+                            "user:pass@host:port или socks5://...",
+                            self.hide_passwords,
+                        );
+                        route_box(
+                            &mut cols[1],
+                            "Резервный маршрут",
+                            &mut self.backup,
+                            "direct или второй прокси",
+                            self.hide_passwords,
+                        );
+                    });
+
                     ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Форматы:").small().color(DIM));
+                        ui.label(RichText::new("host:port").small().monospace().color(MUTED));
+                        ui.label(RichText::new("·").small().color(DIM));
+                        ui.label(
+                            RichText::new("user:pass@host:port")
+                                .small()
+                                .monospace()
+                                .color(MUTED),
+                        );
+                        ui.label(RichText::new("·").small().color(DIM));
+                        ui.label(
+                            RichText::new("socks5://host:port")
+                                .small()
+                                .monospace()
+                                .color(MUTED),
+                        );
+                        ui.label(RichText::new("·").small().color(DIM));
+                        ui.label(RichText::new("direct").small().monospace().color(MUTED));
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
                     ui.horizontal(|ui| {
                         ui.checkbox(
                             &mut self.windows_proxy,
-                            "Использовать системный HTTPS-прокси Windows",
+                            RichText::new("Системный HTTPS-прокси Windows").color(TEXT),
                         );
-                        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(can_start, Button::new("Сохранить маршруты"))
-                                .clicked()
-                            {
-                                self.save_routes();
-                            }
-                        });
+                        ui.label(
+                            RichText::new("действует только на время сеанса")
+                                .small()
+                                .color(DIM),
+                        );
                     });
-                });
-                ui.label(
-                    RichText::new("Системный режим действует на время сеанса и может затронуть другие приложения.")
-                        .small()
-                        .color(MUTED),
-                );
-            });
-            ui.add_space(13.0);
 
+                    ui.add_space(4.0);
+                    let header_title = format!(
+                        "Дополнительные настройки · {} доменов · {} с",
+                        self.host_count(),
+                        self.timeout_input.trim()
+                    );
+                    egui::CollapsingHeader::new(RichText::new(header_title).color(MUTED))
+                        .show(ui, |ui| {
+                            ui.add_space(4.0);
+                            ui.columns(2, |cols| {
+                                text_field(
+                                    &mut cols[0],
+                                    "Тайм-аут попытки (сек)",
+                                    &mut self.timeout_input,
+                                    "1–60",
+                                );
+                                text_field(
+                                    &mut cols[1],
+                                    "Проверочный домен (check_host)",
+                                    &mut self.check_host,
+                                    "antigravity.google",
+                                );
+                            });
+                            ui.add_space(4.0);
+                            text_field(
+                                ui,
+                                "Путь к Antigravity.exe (пусто — автопоиск)",
+                                &mut self.app_path,
+                                "C:\\...\\Antigravity.exe",
+                            );
+                            ui.add_space(4.0);
+                            let label =
+                                ui.label(RichText::new("Разрешённые домены (hosts)").strong());
+                            ui.add(
+                                TextEdit::multiline(&mut self.hosts_text)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_rows(4)
+                                    .desired_width(ui.available_width()),
+                            )
+                            .labelled_by(label.id);
+                        });
+                });
+
+                let _ = can_start;
+            });
+        }
+
+        fn actions_bar(&mut self, ctx: &Context, ui: &mut Ui, can_start: bool) {
             ui.horizontal_wrapped(|ui| {
                 let start_button = Button::new(
-                    RichText::new("Запустить Antigravity")
-                        .color(Color32::from_rgb(8, 24, 45))
+                    RichText::new("  Запустить Antigravity  ")
+                        .color(BLUE_DARK)
                         .strong(),
                 )
-                .fill(BLUE);
+                .fill(BLUE)
+                .corner_radius(7);
                 if ui.add_enabled(can_start, start_button).clicked() {
                     self.start(ctx, Operation::Launch);
                 }
-                if ui.add_enabled(can_start, Button::new("Проверить маршруты")).clicked() {
+
+                let check_button = Button::new(RichText::new("Проверить маршруты").strong())
+                    .corner_radius(7);
+                if ui.add_enabled(can_start, check_button).clicked() {
                     self.start(ctx, Operation::Check);
                 }
+
+                let demo_button = Button::new("Тест отказа").corner_radius(7);
                 if ui
-                    .add_enabled(can_start, Button::new("Тест отказа"))
-                    .on_hover_text("Запускает Antigravity с недоступным основным и встроенным резервным HTTP-прокси.")
+                    .add_enabled(can_start, demo_button)
+                    .on_hover_text(
+                        "Запускает Antigravity с недоступным основным и встроенным резервным HTTP-прокси.",
+                    )
                     .clicked()
                 {
                     self.start(ctx, Operation::Demo);
                 }
-                let stoppable = self.worker.as_ref().is_some_and(|worker| worker.stop.is_some());
-                if ui.add_enabled(stoppable, Button::new("Остановить")).clicked() {
+
+                let stoppable = self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.stop.is_some());
+                let stop_button = if stoppable {
+                    Button::new(RichText::new("Остановить").color(RED).strong())
+                        .fill(RED.linear_multiply(0.14))
+                        .stroke(Stroke::new(1.0_f32, RED.linear_multiply(0.5)))
+                        .corner_radius(7)
+                } else {
+                    Button::new("Остановить").corner_radius(7)
+                };
+                if ui.add_enabled(stoppable, stop_button).clicked() {
                     self.stop();
                 }
             });
+        }
 
-            ui.add_space(13.0);
+        fn journal_card(&mut self, ctx: &Context, ui: &mut Ui, busy: bool) {
             card().show(ui, |ui| {
                 ui.set_min_size(egui::vec2(
                     ui.available_width(),
-                    ui.available_height().max(108.0),
+                    ui.available_height().max(150.0),
                 ));
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Журнал маршрутов").size(19.0).strong());
+                    ui.label(
+                        RichText::new("Журнал маршрутов")
+                            .size(17.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    if !self.journal.is_empty() {
+                        badge(ui, &format!("{}", self.journal.len()), DIM);
+                    }
                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(!self.journal.is_empty(), Button::new("Очистить"))
@@ -432,26 +545,63 @@ mod desktop {
                             );
                         }
                         if ui
-                            .add_enabled(!busy, Button::new("Восстановить прокси Windows"))
+                            .add_enabled(!busy, Button::new("Восстановить прокси"))
+                            .on_hover_text("Вернуть системные настройки HTTPS-прокси Windows")
                             .clicked()
                         {
                             self.restore();
                         }
                     });
                 });
-                ui.separator();
-                ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
-                    if self.journal.is_empty() {
-                        ui.label(
-                            RichText::new("Здесь появятся результаты проверки и переключения.")
-                                .color(MUTED),
-                        );
-                    }
-                    for line in &self.journal {
-                        ui.label(RichText::new(line).color(MUTED));
-                    }
-                });
+                ui.add_space(6.0);
+
+                Frame::new()
+                    .fill(PANEL_ALT)
+                    .stroke(Stroke::new(1.0_f32, BORDER))
+                    .corner_radius(7)
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_min_size(egui::vec2(
+                            ui.available_width(),
+                            ui.available_height().max(110.0),
+                        ));
+                        ScrollArea::vertical()
+                            .stick_to_bottom(true)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if self.journal.is_empty() {
+                                    ui.label(
+                                        RichText::new(
+                                            "Здесь появятся результаты проверки маршрутов, DNS и переключений.",
+                                        )
+                                        .color(DIM),
+                                    );
+                                }
+                                for line in &self.journal {
+                                    let color = log_line_color(line);
+                                    ui.label(
+                                        RichText::new(line)
+                                            .monospace()
+                                            .size(12.5)
+                                            .color(color),
+                                    );
+                                }
+                            });
+                    });
             });
+        }
+
+        fn dashboard(&mut self, ctx: &Context, ui: &mut Ui) {
+            let busy = self.worker.is_some();
+            let can_start = !busy && self.config.is_some();
+
+            self.header(ui);
+            ui.add_space(16.0);
+            self.routes_card(ui, busy, can_start);
+            ui.add_space(12.0);
+            self.actions_bar(ctx, ui, can_start);
+            ui.add_space(12.0);
+            self.journal_card(ctx, ui, busy);
         }
     }
 
@@ -467,7 +617,7 @@ mod desktop {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             egui::CentralPanel::default()
-                .frame(Frame::new().fill(BACKGROUND).inner_margin(Margin::same(23)))
+                .frame(Frame::new().fill(BACKGROUND).inner_margin(Margin::same(22)))
                 .show(ctx, |ui| self.dashboard(ctx, ui));
         }
     }
@@ -481,14 +631,85 @@ mod desktop {
         }
     }
 
-    fn load_config() -> io::Result<Config> {
-        let path = std::env::current_exe()?.with_file_name("routes.json");
-        match Config::load(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Config::parse(include_str!("../../routes.json"))
+    fn route_kind_badge(value: &str) -> (&'static str, Color32) {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            ("ПУСТО", DIM)
+        } else if trimmed.eq_ignore_ascii_case("direct") {
+            ("DIRECT", GREEN)
+        } else if trimmed.starts_with("socks5://") || trimmed.starts_with("SOCKS5://") {
+            ("SOCKS5", AMBER)
+        } else if let Some((_, auth)) = split_http_proxy(trimmed) {
+            if auth.is_some() {
+                ("HTTP+AUTH", BLUE)
+            } else {
+                ("HTTP", BLUE)
             }
-            result => result,
+        } else {
+            ("ПРОВЕРЬТЕ", RED)
         }
+    }
+
+    fn log_line_color(line: &str) -> Color32 {
+        let lower = line.to_lowercase();
+        if lower.contains("ошибка")
+            || lower.contains("10061")
+            || lower.contains("ни один маршрут")
+            || lower.contains("exit code: 1")
+            || lower.contains("http 5")
+        {
+            RED
+        } else if lower.contains("тайм-аут")
+            || lower.contains("отклонён")
+            || lower.contains("http 403")
+            || lower.contains("http 429")
+            || lower.contains("остановлен")
+        {
+            AMBER
+        } else if lower.contains("открыт")
+            || lower.contains("http 200")
+            || lower.contains("http 204")
+            || lower.contains("http 301")
+            || lower.contains("http 302")
+            || lower.contains("доступно маршрутов")
+            || lower.contains("восстановлен")
+            || lower.contains("сохранено")
+            || lower.contains("запущен")
+        {
+            GREEN
+        } else if lower.contains("системный dns:") || lower.contains("pac:") {
+            BLUE
+        } else {
+            MUTED
+        }
+    }
+
+    fn badge(ui: &mut Ui, text: &str, color: Color32) {
+        Frame::new()
+            .fill(color.linear_multiply(0.14))
+            .stroke(Stroke::new(1.0_f32, color.linear_multiply(0.35)))
+            .corner_radius(5)
+            .inner_margin(Margin::symmetric(6, 2))
+            .show(ui, |ui| {
+                ui.label(RichText::new(text).size(10.5).strong().color(color));
+            });
+    }
+
+    fn status_pill(ui: &mut Ui, text: &str, color: Color32) {
+        Frame::new()
+            .fill(color.linear_multiply(0.14))
+            .stroke(Stroke::new(1.0_f32, color.linear_multiply(0.4)))
+            .corner_radius(255)
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (dot, _) =
+                        ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.0, color);
+                    ui.label(RichText::new(text).size(12.5).strong().color(color));
+                });
+            });
     }
 
     fn card() -> Frame {
@@ -499,14 +720,50 @@ mod desktop {
             .inner_margin(Margin::same(16))
     }
 
-    fn route_field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
-        let label = ui.label(RichText::new(label).strong());
+    fn route_box(
+        ui: &mut Ui,
+        label_text: &str,
+        value: &mut String,
+        hint: &str,
+        password: bool,
+    ) {
+        let (kind, kind_color) = route_kind_badge(value);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(label_text).strong().color(TEXT));
+            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                badge(ui, kind, kind_color);
+            });
+        });
+        ui.add_space(2.0);
+        ui.add(
+            TextEdit::singleline(value)
+                .password(password)
+                .font(egui::TextStyle::Monospace)
+                .hint_text(hint)
+                .margin(egui::vec2(10.0, 8.0))
+                .desired_width(ui.available_width()),
+        );
+    }
+
+    fn text_field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
+        let label = ui.label(RichText::new(label).strong().color(TEXT));
         ui.add(
             TextEdit::singleline(value)
                 .hint_text(hint)
+                .margin(egui::vec2(8.0, 6.0))
                 .desired_width(ui.available_width()),
         )
         .labelled_by(label.id);
+    }
+
+    fn load_config() -> io::Result<Config> {
+        let path = std::env::current_exe()?.with_file_name("routes.json");
+        match Config::load(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Config::parse(include_str!("../../routes.json"))
+            }
+            result => result,
+        }
     }
 
     fn run_operation(
@@ -547,11 +804,42 @@ mod desktop {
         })
     }
 
+    fn install_fonts(ctx: &Context) {
+        let Some(windows) = std::env::var_os("SystemRoot") else {
+            return;
+        };
+        let fonts_dir = PathBuf::from(windows).join("Fonts");
+        let mut fonts = FontDefinitions::default();
+        if let Ok(ui_font) = std::fs::read(fonts_dir.join("segoeui.ttf")) {
+            let name = "Segoe UI".to_owned();
+            fonts
+                .font_data
+                .insert(name.clone(), egui::FontData::from_owned(ui_font).into());
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, name);
+        }
+        if let Ok(mono_font) = std::fs::read(fonts_dir.join("consola.ttf")) {
+            let name = "Consolas".to_owned();
+            fonts
+                .font_data
+                .insert(name.clone(), egui::FontData::from_owned(mono_font).into());
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .insert(0, name);
+        }
+        ctx.set_fonts(fonts);
+    }
+
     pub fn run() -> eframe::Result {
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_inner_size([850.0, 595.0])
-                .with_min_inner_size([680.0, 525.0]),
+                .with_inner_size([920.0, 680.0])
+                .with_min_inner_size([720.0, 560.0]),
             ..Default::default()
         };
         eframe::run_native(
@@ -560,31 +848,28 @@ mod desktop {
             Box::new(|creation| {
                 let ctx = &creation.egui_ctx;
                 let mut style = (*ctx.style()).clone();
-                style.visuals = egui::Visuals::dark();
-                style.visuals.override_text_color = Some(TEXT);
-                style.visuals.extreme_bg_color = BACKGROUND;
-                style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(42, 57, 78);
-                style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(53, 71, 99);
+                let mut visuals = egui::Visuals::dark();
+                visuals.override_text_color = Some(TEXT);
+                visuals.panel_fill = BACKGROUND;
+                visuals.extreme_bg_color = PANEL_ALT;
+                visuals.selection.bg_fill = BLUE.linear_multiply(0.32);
+                visuals.selection.stroke = Stroke::new(1.0_f32, BLUE);
+                visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+                visuals.widgets.inactive.bg_fill = Color32::from_rgb(31, 41, 58);
+                visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+                visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+                visuals.widgets.hovered.bg_fill = Color32::from_rgb(41, 55, 78);
+                visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
+                visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+                visuals.widgets.active.bg_fill = Color32::from_rgb(49, 66, 94);
+                visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, BLUE);
+                visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
+                style.visuals = visuals;
                 style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-                style.spacing.button_padding = egui::vec2(12.0, 8.0);
+                style.spacing.button_padding = egui::vec2(12.0, 7.0);
                 ctx.set_style(style);
 
-                if let Some(windows) = std::env::var_os("SystemRoot") {
-                    let font_path = PathBuf::from(windows).join("Fonts").join("segoeui.ttf");
-                    if let Ok(font) = std::fs::read(font_path) {
-                        let mut fonts = FontDefinitions::default();
-                        let name = "Segoe UI".to_owned();
-                        fonts
-                            .font_data
-                            .insert(name.clone(), egui::FontData::from_owned(font).into());
-                        fonts
-                            .families
-                            .entry(FontFamily::Proportional)
-                            .or_default()
-                            .insert(0, name);
-                        ctx.set_fonts(fonts);
-                    }
-                }
+                install_fonts(ctx);
                 Ok(Box::new(Desktop::new()))
             }),
         )
