@@ -28,17 +28,40 @@ pub enum ClientProfile {
     App,
     Ide,
     VsCode,
+    Cursor,
+    Windsurf,
+    Codex,
+    Claude,
+    ClaudeDesktop,
 }
 
 impl ClientProfile {
-    pub const ALL: [Self; 3] = [Self::App, Self::Ide, Self::VsCode];
+    pub const ALL: [Self; 8] = [
+        Self::App,
+        Self::Ide,
+        Self::VsCode,
+        Self::Cursor,
+        Self::Windsurf,
+        Self::Codex,
+        Self::Claude,
+        Self::ClaudeDesktop,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::App => "Antigravity App",
             Self::Ide => "Antigravity IDE",
             Self::VsCode => "VS Code",
+            Self::Cursor => "Cursor",
+            Self::Windsurf => "Windsurf",
+            Self::Codex => "Codex CLI",
+            Self::Claude => "Claude Code",
+            Self::ClaudeDesktop => "Claude Desktop",
         }
+    }
+
+    pub fn is_cli(self) -> bool {
+        matches!(self, Self::Codex | Self::Claude)
     }
 
     pub fn parse_cli(value: &str) -> io::Result<Self> {
@@ -46,9 +69,14 @@ impl ClientProfile {
             "app" | "antigravity" => Ok(Self::App),
             "ide" | "antigravity-ide" => Ok(Self::Ide),
             "vscode" | "code" => Ok(Self::VsCode),
+            "cursor" => Ok(Self::Cursor),
+            "windsurf" => Ok(Self::Windsurf),
+            "codex" => Ok(Self::Codex),
+            "claude" | "claude-code" => Ok(Self::Claude),
+            "claude-desktop" => Ok(Self::ClaudeDesktop),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "Укажите --client app, ide или vscode.",
+                "Укажите --client app, ide, vscode, cursor, windsurf, codex, claude или claude-desktop.",
             )),
         }
     }
@@ -92,7 +120,9 @@ pub async fn launch(
         ));
     }
     let app = std::path::absolute(app)?;
-    ensure_closed(&app).await?;
+    if !client.is_cli() {
+        ensure_closed(&app).await?;
+    }
 
     let demo = if demo {
         Some(DemoRoutes::start(&config, &report).await?)
@@ -119,19 +149,22 @@ pub async fn launch(
 
     let pac = format!("http://{address}/proxy.pac");
     let mut command = Command::new(app);
+    if !client.is_cli() {
+        command.arg(format!("--proxy-pac-url={pac}"));
+    }
     command
-        .arg(format!("--proxy-pac-url={pac}"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if backend_proxy || system_proxy {
+    if backend_proxy || system_proxy || client.is_cli() {
         command
             .env("HTTPS_PROXY", format!("http://{address}"))
+            .env("HTTP_PROXY", format!("http://{address}"))
             .env("AGY_LLM_GATEWAY_PROXY_URL", format!("http://{address}"))
             .env("NO_PROXY", "localhost,127.0.0.1,::1");
     }
     let mut child = command.spawn()?;
-    report(format!("Antigravity запущен. PAC: {pac}"));
+    report(format!("{} запущен. PAC: {pac}", client.label()));
     if backend_proxy || system_proxy {
         report("Прокси задан для сетевого процесса Antigravity на время сеанса.".into());
     }
@@ -303,6 +336,19 @@ pub fn check_proxy_loop(address: SocketAddr, config: &Config) -> io::Result<()> 
     Ok(())
 }
 
+fn find_in_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(windows)]
 pub fn find_client(client: ClientProfile) -> Option<PathBuf> {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
@@ -319,6 +365,20 @@ pub fn find_client(client: ClientProfile) -> Option<PathBuf> {
             }
             list
         }
+        ClientProfile::Cursor => vec![local.join("Programs").join("cursor").join("Cursor.exe")],
+        ClientProfile::Windsurf => vec![local.join("Programs").join("Windsurf").join("Windsurf.exe")],
+        ClientProfile::ClaudeDesktop => {
+            vec![local.join("AnthropicClaude").join("claude.exe")]
+        }
+        ClientProfile::Codex => {
+            return find_in_path(&["codex.exe", "codex.cmd"]);
+        }
+        ClientProfile::Claude => {
+            return find_in_path(&["claude.exe", "claude.cmd"]).or_else(|| {
+                let p = local.join("Programs").join("claude").join("claude.exe");
+                p.is_file().then_some(p)
+            });
+        }
     };
     candidates.into_iter().find(|path| path.is_file())
 }
@@ -332,6 +392,15 @@ pub fn find_client(client: ClientProfile) -> Option<PathBuf> {
         ClientProfile::VsCode => {
             PathBuf::from("/Applications/Visual Studio Code.app/Contents/MacOS/Electron")
         }
+        ClientProfile::Cursor => PathBuf::from("/Applications/Cursor.app/Contents/MacOS/Cursor"),
+        ClientProfile::Windsurf => {
+            PathBuf::from("/Applications/Windsurf.app/Contents/MacOS/Windsurf")
+        }
+        ClientProfile::ClaudeDesktop => {
+            PathBuf::from("/Applications/Claude.app/Contents/MacOS/Claude")
+        }
+        ClientProfile::Codex => return find_in_path(&["codex"]),
+        ClientProfile::Claude => return find_in_path(&["claude"]),
     };
     path.is_file().then_some(path)
 }
@@ -339,8 +408,15 @@ pub fn find_client(client: ClientProfile) -> Option<PathBuf> {
 #[cfg(all(not(windows), not(target_os = "macos")))]
 pub fn find_client(client: ClientProfile) -> Option<PathBuf> {
     let candidates: &[&str] = match client {
-        ClientProfile::App | ClientProfile::Ide => &["/usr/bin/antigravity", "/opt/antigravity/antigravity"],
+        ClientProfile::App | ClientProfile::Ide => {
+            &["/usr/bin/antigravity", "/opt/antigravity/antigravity"]
+        }
         ClientProfile::VsCode => &["/usr/bin/code", "/snap/bin/code"],
+        ClientProfile::Cursor => &["/usr/bin/cursor", "/opt/cursor/cursor"],
+        ClientProfile::Windsurf => &["/usr/bin/windsurf", "/opt/windsurf/windsurf"],
+        ClientProfile::ClaudeDesktop => &["/usr/bin/claude-desktop"],
+        ClientProfile::Codex => return find_in_path(&["codex"]),
+        ClientProfile::Claude => return find_in_path(&["claude"]),
     };
     candidates.iter().map(PathBuf::from).find(|p| p.is_file())
 }

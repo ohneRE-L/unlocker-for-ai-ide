@@ -7,7 +7,7 @@
 ## Возможности
 
 - **Типы маршрутов (до 8 в окне и `routes.json`):** `direct`, HTTP CONNECT (`host:port`, `user:pass@host:port`, `http://user:pass@host:port`) и SOCKS5 (`socks5://host:port`, `socks5://user:pass@host:port` по RFC 1928/1929) с маскировкой паролей в логах (`***@host:port`).
-- **Профили клиентов:** `Antigravity App`, `Antigravity IDE` и `VS Code` (автопоиск под Windows, macOS и Linux, флаг `--client app|ide|vscode`).
+- **Профили клиентов:** `Antigravity App`, `Antigravity IDE`, `VS Code`, `Cursor`, `Windsurf`, `Codex CLI`, `Claude Code` и `Claude Desktop` (автопоиск под Windows, macOS и Linux, флаг `--client app|ide|vscode|cursor|windsurf|codex|claude|claude-desktop`).
 - **Быстрое переключение:** после ошибки или тайм-аута маршрут временно пропускается на 30 секунд; если недоступны все, пробуются снова по порядку.
 - **Диагностика и обслуживание:** `check` (DNS + каждый маршрут отдельно с HTTP-кодом и мс), `flush-dns` (`ipconfig /flushdns`), `check-update` (релизы GitHub) и автозапуск Windows (`HKCU\...\Run`).
 - **Окно (`antigravity-route-ui.exe`):** динамический список до 8 маршрутов (`+ Добавить`, `↑`/`↓`, `×`, `Скрыть/Показать`), цветные бейджи типа, выбор клиента, автозапуск, сохранение в `routes.json`, цветная моноширинная консоль журнала.

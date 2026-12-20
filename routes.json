@@ -11,6 +11,12 @@
     "generativelanguage.googleapis.com",
     "lh3.googleusercontent.com",
     "play.googleapis.com",
+    "api.openai.com",
+    "auth.openai.com",
+    "chatgpt.com",
+    "api.anthropic.com",
+    "console.anthropic.com",
+    "claude.ai",
     "antigravity-hub-auto-updater-974169037036.us-central1.run.app"
   ],
   "check_host": "antigravity.google",

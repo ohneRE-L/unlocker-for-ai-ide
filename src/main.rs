@@ -26,7 +26,7 @@ enum Action {
     Launch {
         #[arg(long)]
         app: Option<PathBuf>,
-        /// Профиль клиента: app, ide или vscode.
+        /// Профиль клиента: app, ide, vscode, cursor, windsurf, codex, claude или claude-desktop.
         #[arg(long, default_value = "app")]
         client: String,
         /// Передать прокси процессам Antigravity через окружение.

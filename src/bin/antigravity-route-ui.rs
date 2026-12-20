@@ -273,13 +273,13 @@ mod desktop {
             while let Ok(update) = self.receiver.try_recv() {
                 match update {
                     Update::Line(line) => {
-                        if line.starts_with("Antigravity запущен.")
+                        if line.contains(" запущен. PAC:")
                             && self
                                 .worker
                                 .as_ref()
                                 .is_some_and(|worker| worker.stop.is_some())
                         {
-                            self.status = "Antigravity запущен";
+                            self.status = "Запущен";
                             self.status_color = GREEN;
                         }
                         self.log(line);
