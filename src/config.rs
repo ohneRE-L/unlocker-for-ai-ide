@@ -50,12 +50,18 @@ impl Route {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub hosts: BTreeSet<String>,
     pub check_host: String,
     pub timeout_seconds: u64,
+    #[serde(default = "default_true")]
+    pub system_proxy: bool,
     pub routes: Vec<Route>,
 }
 

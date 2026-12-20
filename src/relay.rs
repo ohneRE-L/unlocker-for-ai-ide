@@ -544,6 +544,7 @@ mod tests {
             hosts: BTreeSet::from(["antigravity.google".to_owned()]),
             check_host: "antigravity.google".to_owned(),
             timeout_seconds: 2,
+            system_proxy: false,
             routes: vec![Route::Direct],
         });
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -596,6 +597,7 @@ mod tests {
             hosts: BTreeSet::from(["antigravity.google".to_owned()]),
             check_host: "antigravity.google".to_owned(),
             timeout_seconds: 2,
+            system_proxy: false,
             routes: vec![
                 Route::HttpProxy {
                     address: primary_addr.to_string(),

@@ -124,6 +124,7 @@ mod desktop {
                         .collect::<Vec<_>>()
                         .join("\n");
                     app.check_host = config.check_host.clone();
+                    app.windows_proxy = config.system_proxy;
                     app.config = Some(config);
                 }
                 Err(error) => app.show_error(format!("Не удалось прочитать routes.json. {error}")),
@@ -150,6 +151,7 @@ mod desktop {
                 .map(str::to_owned)
                 .collect();
             config.check_host = self.check_host.trim().to_owned();
+            config.system_proxy = self.windows_proxy;
             config.with_routes(&self.routes)
         }
 
@@ -473,10 +475,24 @@ mod desktop {
                                 }
                             });
                         ui.add_space(8.0);
-                        ui.checkbox(
-                            &mut self.windows_proxy,
-                            RichText::new("Системный прокси Windows").color(TEXT),
-                        );
+                        if ui
+                            .checkbox(
+                                &mut self.windows_proxy,
+                                RichText::new("Системный прокси Windows").color(TEXT),
+                            )
+                            .changed()
+                        {
+                            if let (Some(config), Some(path)) =
+                                (self.config.as_mut(), self.config_path.as_ref())
+                            {
+                                config.system_proxy = self.windows_proxy;
+                                if let Err(error) = config.save(path) {
+                                    self.show_error(format!(
+                                        "Не удалось сохранить routes.json. {error}"
+                                    ));
+                                }
+                            }
+                        }
                         if ui
                             .checkbox(
                                 &mut self.autostart,
