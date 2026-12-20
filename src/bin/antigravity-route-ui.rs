@@ -61,6 +61,10 @@ mod desktop {
         config_path: Option<PathBuf>,
         primary: String,
         backup: String,
+        timeout_input: String,
+        app_path: String,
+        hosts_text: String,
+        check_host: String,
         windows_proxy: bool,
         status: &'static str,
         status_color: Color32,
@@ -82,6 +86,10 @@ mod desktop {
                     .map(|path| path.with_file_name("routes.json")),
                 primary: String::new(),
                 backup: String::new(),
+                timeout_input: "5".to_owned(),
+                app_path: String::new(),
+                hosts_text: String::new(),
+                check_host: String::new(),
                 windows_proxy: true,
                 status: "Готов к запуску",
                 status_color: GREEN,
@@ -94,8 +102,16 @@ mod desktop {
             match config {
                 Ok(config) => {
                     let mut routes = config.routes.iter();
-                    app.primary = routes.next().map_or("", |route| route.label()).into();
-                    app.backup = routes.next().map_or("", |route| route.label()).into();
+                    app.primary = routes.next().map_or_else(String::new, |route| route.label());
+                    app.backup = routes.next().map_or_else(String::new, |route| route.label());
+                    app.timeout_input = config.timeout_seconds.to_string();
+                    app.hosts_text = config
+                        .hosts
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    app.check_host = config.check_host.clone();
                     app.config = Some(config);
                 }
                 Err(error) => app.show_error(format!("Не удалось прочитать routes.json. {error}")),
@@ -103,13 +119,35 @@ mod desktop {
             app
         }
 
+        fn build_config(&self) -> io::Result<Config> {
+            let mut config = self
+                .config
+                .clone()
+                .ok_or_else(|| io::Error::other("Конфигурация не загружена."))?;
+            config.timeout_seconds = self.timeout_input.trim().parse::<u64>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Укажите timeout_seconds от 1 до 60.",
+                )
+            })?;
+            config.hosts = self
+                .hosts_text
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect();
+            config.check_host = self.check_host.trim().to_owned();
+            config.with_route_fields(&self.primary, &self.backup)
+        }
+
         fn start(&mut self, ctx: &Context, operation: Operation) {
-            let Some(config) = self.config.clone() else {
+            let Some(base_config) = self.config.clone() else {
                 return;
             };
             let config = match operation {
-                Operation::Demo => Ok(config),
-                _ => config.with_route_fields(&self.primary, &self.backup),
+                Operation::Demo => Ok(base_config),
+                _ => self.build_config(),
             };
             let config = match config {
                 Ok(config) => Arc::new(config),
@@ -129,6 +167,8 @@ mod desktop {
             let sender = self.sender.clone();
             let ctx = ctx.clone();
             let windows_proxy = self.windows_proxy;
+            let app_override =
+                (!self.app_path.trim().is_empty()).then(|| PathBuf::from(self.app_path.trim()));
             let thread = thread::spawn(move || {
                 let log_sender = sender.clone();
                 let log_ctx = ctx.clone();
@@ -136,7 +176,14 @@ mod desktop {
                     let _ = log_sender.send(Update::Line(line));
                     log_ctx.request_repaint();
                 });
-                let result = run_operation(operation, config, windows_proxy, report, cancel);
+                let result = run_operation(
+                    operation,
+                    config,
+                    app_override,
+                    windows_proxy,
+                    report,
+                    cancel,
+                );
                 let _ = sender.send(Update::Finished(result));
                 ctx.request_repaint();
             });
@@ -155,14 +202,11 @@ mod desktop {
         }
 
         fn save_routes(&mut self) {
-            let Some(config) = self.config.clone() else {
-                return;
-            };
             let Some(path) = self.config_path.clone() else {
                 self.show_error("Не удалось определить путь к routes.json.".into());
                 return;
             };
-            let updated = match config.with_route_fields(&self.primary, &self.backup) {
+            let updated = match self.build_config() {
                 Ok(config) => config,
                 Err(error) => {
                     self.show_error(error.to_string());
@@ -265,15 +309,55 @@ mod desktop {
                 ui.add_space(6.0);
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.columns(2, |cols| {
-                        route_field(&mut cols[0], "Основной", &mut self.primary, "host:port");
+                        route_field(
+                            &mut cols[0],
+                            "Основной",
+                            &mut self.primary,
+                            "host:port, socks5://host:port или direct",
+                        );
                         route_field(
                             &mut cols[1],
                             "Резервный",
                             &mut self.backup,
-                            "host:port или direct",
+                            "host:port, socks5://host:port или direct",
                         );
                     });
-                    ui.label(RichText::new("Введите direct для прямого подключения.").color(MUTED));
+                    ui.label(
+                        RichText::new(
+                            "Поддерживаются HTTP-прокси (host:port), SOCKS5 (socks5://host:port) и direct.",
+                        )
+                        .color(MUTED),
+                    );
+                    ui.add_space(6.0);
+                    egui::CollapsingHeader::new("Дополнительные настройки").show(ui, |ui| {
+                        ui.columns(2, |cols| {
+                            route_field(
+                                &mut cols[0],
+                                "Тайм-аут попытки (сек)",
+                                &mut self.timeout_input,
+                                "1–60",
+                            );
+                            route_field(
+                                &mut cols[1],
+                                "Проверочный домен (check_host)",
+                                &mut self.check_host,
+                                "antigravity.google",
+                            );
+                        });
+                        route_field(
+                            ui,
+                            "Путь к Antigravity.exe (пусто — автопоиск)",
+                            &mut self.app_path,
+                            "C:\\...\\Antigravity.exe",
+                        );
+                        let label = ui.label(RichText::new("Разрешённые домены (hosts)").strong());
+                        ui.add(
+                            TextEdit::multiline(&mut self.hosts_text)
+                                .desired_rows(4)
+                                .desired_width(ui.available_width()),
+                        )
+                        .labelled_by(label.id);
+                    });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.checkbox(
@@ -333,6 +417,12 @@ mod desktop {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Журнал маршрутов").size(19.0).strong());
                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!self.journal.is_empty(), Button::new("Очистить"))
+                            .clicked()
+                        {
+                            self.journal.clear();
+                        }
                         if ui
                             .add_enabled(!self.journal.is_empty(), Button::new("Копировать"))
                             .clicked()
@@ -422,6 +512,7 @@ mod desktop {
     fn run_operation(
         operation: Operation,
         config: Arc<Config>,
+        app: Option<PathBuf>,
         windows_proxy: bool,
         report: Reporter,
         cancel: oneshot::Receiver<()>,
@@ -437,7 +528,7 @@ mod desktop {
             match operation {
                 Operation::Launch | Operation::Demo => {
                     let options = LaunchOptions {
-                        app: None,
+                        app,
                         backend_proxy: true,
                         system_proxy: windows_proxy,
                         demo: matches!(operation, Operation::Demo),

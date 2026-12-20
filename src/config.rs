@@ -7,13 +7,32 @@ use serde::{Deserialize, Serialize};
 pub enum Route {
     Direct,
     HttpProxy { address: String },
+    Socks5 { address: String },
 }
 
 impl Route {
-    pub fn label(&self) -> &str {
+    pub fn label(&self) -> String {
         match self {
-            Self::Direct => "direct",
-            Self::HttpProxy { address } => address,
+            Self::Direct => "direct".to_owned(),
+            Self::HttpProxy { address } => address.clone(),
+            Self::Socks5 { address } => format!("socks5://{address}"),
+        }
+    }
+
+    pub fn parse_field(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("direct") {
+            Self::Direct
+        } else if let Some(address) = value
+            .strip_prefix("socks5://")
+            .or_else(|| value.strip_prefix("SOCKS5://"))
+        {
+            Self::Socks5 {
+                address: address.trim().to_owned(),
+            }
+        } else {
+            Self::HttpProxy {
+                address: value.trim().to_owned(),
+            }
         }
     }
 }
@@ -53,15 +72,7 @@ impl Config {
         self.routes = [primary, backup.trim()]
             .into_iter()
             .filter(|value| !value.is_empty())
-            .map(|value| {
-                if value.eq_ignore_ascii_case("direct") {
-                    Route::Direct
-                } else {
-                    Route::HttpProxy {
-                        address: value.to_owned(),
-                    }
-                }
-            })
+            .map(Route::parse_field)
             .chain(extra)
             .collect();
         self.validate()
@@ -83,7 +94,7 @@ impl Config {
             return Err(invalid("Укажите от одного до восьми маршрутов."));
         }
         for route in &self.routes {
-            if let Route::HttpProxy { address } = route {
+            if let Route::HttpProxy { address } | Route::Socks5 { address } = route {
                 let endpoint = address.rsplit_once(':').and_then(|(host, port)| {
                     let is_host = hostname(host).is_some()
                         || host
@@ -93,7 +104,9 @@ impl Config {
                     port.parse::<u16>().ok().filter(|port| is_host && *port > 0)
                 });
                 if endpoint.is_none() {
-                    return Err(invalid("Для http_proxy укажите адрес в формате host:port."));
+                    return Err(invalid(
+                        "Для http_proxy и socks5 укажите адрес в формате host:port.",
+                    ));
                 }
             }
         }
@@ -175,6 +188,24 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("routes.json");
         let config = Config::load(&path).unwrap();
         assert!(config.clone().with_route_fields("not-a-proxy", "").is_err());
+        assert!(config.clone().with_route_fields("socks5://bad", "").is_err());
         assert!(config.with_route_fields("", "direct").is_err());
+    }
+
+    #[test]
+    fn route_fields_parse_socks5_and_direct() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("routes.json");
+        let config = Config::load(&path).unwrap();
+        let updated = config
+            .with_route_fields("socks5://127.0.0.1:1080", "direct")
+            .unwrap();
+        assert_eq!(
+            updated.routes[0],
+            Route::Socks5 {
+                address: "127.0.0.1:1080".into()
+            }
+        );
+        assert_eq!(updated.routes[0].label(), "socks5://127.0.0.1:1080");
+        assert_eq!(updated.routes[1], Route::Direct);
     }
 }

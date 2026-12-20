@@ -1,7 +1,12 @@
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, copy_bidirectional},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, copy_bidirectional},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
     time::{Instant, timeout},
@@ -12,8 +17,52 @@ use crate::config::{Config, Route, connect_target, hostname};
 const HEADER_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_CONNECTIONS: usize = 64;
+const FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 
 pub type Reporter = Arc<dyn Fn(String) + Send + Sync>;
+
+struct RouteHealth {
+    cooldown_until: Mutex<Vec<Option<Instant>>>,
+}
+
+impl RouteHealth {
+    fn new(route_count: usize) -> Self {
+        Self {
+            cooldown_until: Mutex::new(vec![None; route_count]),
+        }
+    }
+
+    fn candidate_indices(&self, now: Instant) -> Vec<usize> {
+        let guard = self.cooldown_until.lock().unwrap_or_else(|e| e.into_inner());
+        let active: Vec<usize> = guard
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, until)| match until {
+                Some(until) if *until > now => None,
+                _ => Some(idx),
+            })
+            .collect();
+        if active.is_empty() {
+            (0..guard.len()).collect()
+        } else {
+            active
+        }
+    }
+
+    fn mark_ok(&self, index: usize) {
+        let mut guard = self.cooldown_until.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.get_mut(index) {
+            *slot = None;
+        }
+    }
+
+    fn mark_failed(&self, index: usize, now: Instant) {
+        let mut guard = self.cooldown_until.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.get_mut(index) {
+            *slot = Some(now + FAILURE_COOLDOWN);
+        }
+    }
+}
 
 pub async fn serve(
     listener: TcpListener,
@@ -24,6 +73,7 @@ pub async fn serve(
     let local_address = listener.local_addr()?;
     let pac = Arc::new(pac_script(local_address, &config));
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let health = Arc::new(RouteHealth::new(config.routes.len()));
     loop {
         let (client, _) = listener.accept().await?;
         let Ok(slot) = slots.clone().try_acquire_owned() else {
@@ -31,10 +81,11 @@ pub async fn serve(
         };
         let config = Arc::clone(&config);
         let pac = Arc::clone(&pac);
+        let health = Arc::clone(&health);
         let report = Arc::clone(&report);
         tokio::spawn(async move {
             let _slot = slot;
-            let _ = handle(client, &pac, &config, system_mode, &report).await;
+            let _ = handle(client, &pac, &config, &health, system_mode, &report).await;
         });
     }
 }
@@ -59,6 +110,7 @@ async fn handle(
     client: TcpStream,
     pac: &str,
     config: &Config,
+    health: &RouteHealth,
     system_mode: bool,
     report: &Reporter,
 ) -> io::Result<()> {
@@ -75,7 +127,7 @@ async fn handle(
         }
         (Some("CONNECT"), Some(target)) => {
             let upstream = if let Some(host) = connect_target(target, &config.hosts) {
-                pick_route(&host, config, report).await
+                pick_route(&host, config, health, report).await
             } else if system_mode {
                 let Some((host, port)) = target.rsplit_once(':') else {
                     return reply(&mut client, "403 Forbidden", "text/plain; charset=utf-8", "").await;
@@ -111,29 +163,39 @@ async fn handle(
 async fn pick_route(
     host: &str,
     config: &Config,
+    health: &RouteHealth,
     report: &Reporter,
 ) -> Option<BufReader<TcpStream>> {
-    for (index, route) in config.routes.iter().enumerate() {
+    let candidates = health.candidate_indices(Instant::now());
+    for index in candidates {
+        let route = &config.routes[index];
         let started = Instant::now();
         let result = timeout(config.route_timeout(), connect(host, route)).await;
         let elapsed = started.elapsed().as_millis();
         let label = route.label();
         match result {
             Ok(Ok(stream)) => {
+                health.mark_ok(index);
                 report(format!(
                     "{host}:443  маршрут {} ({label})  открыт, {elapsed} мс",
                     index + 1
                 ));
                 return Some(stream);
             }
-            Ok(Err(error)) => report(format!(
-                "{host}:443  маршрут {} ({label})  {error}",
-                index + 1
-            )),
-            Err(_) => report(format!(
-                "{host}:443  маршрут {} ({label})  тайм-аут",
-                index + 1
-            )),
+            Ok(Err(error)) => {
+                health.mark_failed(index, Instant::now());
+                report(format!(
+                    "{host}:443  маршрут {} ({label})  {error}",
+                    index + 1
+                ));
+            }
+            Err(_) => {
+                health.mark_failed(index, Instant::now());
+                report(format!(
+                    "{host}:443  маршрут {} ({label})  тайм-аут",
+                    index + 1
+                ));
+            }
         }
     }
     None
@@ -157,6 +219,53 @@ async fn connect(host: &str, route: &Route) -> io::Result<BufReader<TcpStream>> 
                     "HTTP-прокси отклонил CONNECT, код {}",
                     response.code.unwrap_or(0)
                 )));
+            }
+            Ok(upstream)
+        }
+        Route::Socks5 { address } => {
+            let host_bytes = host.as_bytes();
+            let host_len = u8::try_from(host_bytes.len())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "слишком длинное имя хоста"))?;
+            let mut upstream = BufReader::new(TcpStream::connect(address).await?);
+            // RFC 1928 greeting: VER=5, NMETHODS=1, METHOD=0 (no auth)
+            upstream.write_all(&[0x05, 0x01, 0x00]).await?;
+            let mut method_reply = [0u8; 2];
+            upstream.read_exact(&mut method_reply).await?;
+            if method_reply != [0x05, 0x00] {
+                return Err(io::Error::other(
+                    "SOCKS5-прокси не поддерживает подключение без авторизации",
+                ));
+            }
+            // CONNECT request: VER=5, CMD=1, RSV=0, ATYP=3 (domain), LEN, DOMAIN, PORT=443
+            let mut req = Vec::with_capacity(7 + host_bytes.len());
+            req.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_len]);
+            req.extend_from_slice(host_bytes);
+            req.extend_from_slice(&443u16.to_be_bytes());
+            upstream.write_all(&req).await?;
+
+            let mut reply_head = [0u8; 4];
+            upstream.read_exact(&mut reply_head).await?;
+            if reply_head[0] != 0x05 || reply_head[1] != 0x00 {
+                return Err(io::Error::other(format!(
+                    "SOCKS5-прокси отклонил CONNECT, код {}",
+                    reply_head[1]
+                )));
+            }
+            match reply_head[3] {
+                0x01 => {
+                    let mut skip = [0u8; 6];
+                    upstream.read_exact(&mut skip).await?;
+                }
+                0x03 => {
+                    let len = upstream.read_u8().await? as usize;
+                    let mut skip = vec![0u8; len + 2];
+                    upstream.read_exact(&mut skip).await?;
+                }
+                0x04 => {
+                    let mut skip = [0u8; 18];
+                    upstream.read_exact(&mut skip).await?;
+                }
+                _ => return Err(io::Error::other("некорректный тип адреса в ответе SOCKS5")),
             }
             Ok(upstream)
         }
@@ -203,7 +312,66 @@ async fn read_headers(stream: &mut BufReader<impl AsyncRead + Unpin>) -> io::Res
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
-    use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn route_health_skips_cooled_down_route_and_falls_back_when_all_down() {
+        let health = RouteHealth::new(2);
+        let now = Instant::now();
+        assert_eq!(health.candidate_indices(now), vec![0, 1]);
+        health.mark_failed(0, now);
+        assert_eq!(health.candidate_indices(now + Duration::from_secs(5)), vec![1]);
+        health.mark_failed(1, now);
+        // All routes in cooldown -> retry all instead of locking out.
+        assert_eq!(health.candidate_indices(now + Duration::from_secs(5)), vec![0, 1]);
+        assert_eq!(
+            health.candidate_indices(now + FAILURE_COOLDOWN + Duration::from_secs(1)),
+            vec![0, 1]
+        );
+    }
+
+    #[tokio::test]
+    async fn socks5_route_connects_and_relays_bytes() {
+        let socks = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let socks_addr = socks.local_addr().unwrap();
+        let socks_task = tokio::spawn(async move {
+            let (mut socket, _) = socks.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            socket.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [0x05, 0x01, 0x00]);
+            socket.write_all(&[0x05, 0x00]).await.unwrap();
+
+            let mut head = [0u8; 5];
+            socket.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head[..4], &[0x05, 0x01, 0x00, 0x03]);
+            let len = head[4] as usize;
+            let mut rest = vec![0u8; len + 2];
+            socket.read_exact(&mut rest).await.unwrap();
+            assert_eq!(&rest[..len], b"antigravity.google");
+            assert_eq!(&rest[len..], &443u16.to_be_bytes());
+            socket
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x00])
+                .await
+                .unwrap();
+            let mut ping = [0u8; 4];
+            socket.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"ping");
+            socket.write_all(b"pong").await.unwrap();
+        });
+
+        let mut stream = connect(
+            "antigravity.google",
+            &Route::Socks5 {
+                address: socks_addr.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut pong = [0u8; 4];
+        stream.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"pong");
+        socks_task.await.unwrap();
+    }
 
     #[tokio::test]
     async fn rejects_unlisted_host_with_plain_text_403() {

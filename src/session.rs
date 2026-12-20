@@ -181,6 +181,41 @@ pub async fn check(
         Ok(Err(error)) => report(format!("Системный DNS: {error}")),
         Err(_) => report("Системный DNS: тайм-аут".into()),
     }
+    let mut working = 0usize;
+    for (index, route) in config.routes.iter().enumerate() {
+        let mut single = (*config).clone();
+        single.routes = vec![route.clone()];
+        let label = route.label();
+        let started = tokio::time::Instant::now();
+        match probe_via_relay(Arc::new(single), host).await {
+            Ok(status) => {
+                working += 1;
+                report(format!(
+                    "Проверка маршрута {} ({label}): HTTP {status}, {} мс",
+                    index + 1,
+                    started.elapsed().as_millis()
+                ));
+            }
+            Err(error) => report(format!(
+                "Проверка маршрута {} ({label}): ошибка — {error}",
+                index + 1
+            )),
+        }
+    }
+    if working == 0 {
+        return Err(io::Error::other("Ни один маршрут не ответил на проверку HTTPS.").into());
+    }
+    report(format!(
+        "Доступно маршрутов: {working} из {}.",
+        config.routes.len()
+    ));
+    Ok(())
+}
+
+async fn probe_via_relay(
+    config: Arc<Config>,
+    host: &str,
+) -> Result<u16, Box<dyn std::error::Error>> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let address = listener.local_addr()?;
     check_proxy_loop(address, &config)?;
@@ -188,22 +223,21 @@ pub async fn check(
         .no_proxy()
         .proxy(reqwest::Proxy::all(format!("http://{address}"))?)
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(config.route_timeout() * config.routes.len() as u32 + Duration::from_secs(12))
+        .timeout(config.route_timeout() + Duration::from_secs(6))
         .build()?;
     let request = client.head(format!("https://{host}/")).send();
     tokio::select! {
-        result = relay::serve(listener, Arc::clone(&config), false, report.clone()) => result?,
-        response = request => {
-            let response = response?;
-            report(format!("HTTPS через прокси: {host} → HTTP {}", response.status().as_u16()));
+        result = relay::serve(listener, config, false, Arc::new(|_| {})) => {
+            result?;
+            Err(io::Error::other("локальный прокси завершился раньше ответа").into())
         }
+        response = request => Ok(response?.status().as_u16()),
     }
-    Ok(())
 }
 
 pub fn check_proxy_loop(address: SocketAddr, config: &Config) -> io::Result<()> {
     for route in &config.routes {
-        if let Route::HttpProxy { address: proxy } = route {
+        if let Route::HttpProxy { address: proxy } | Route::Socks5 { address: proxy } = route {
             let (host, port) = proxy.rsplit_once(':').expect("validated proxy address");
             if port.parse::<u16>().ok() == Some(address.port())
                 && (host.eq_ignore_ascii_case("localhost")
