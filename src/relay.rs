@@ -128,24 +128,20 @@ async fn handle(
         (Some("CONNECT"), Some(target)) => {
             let upstream = if let Some(host) = connect_target(target, &config.hosts) {
                 pick_route(&host, config, health, report).await
-            } else if system_mode {
+            } else {
                 let Some((host, port)) = target.rsplit_once(':') else {
-                    return reply(&mut client, "403 Forbidden", "text/plain; charset=utf-8", "").await;
+                    return reply(&mut client, "403 Forbidden", "text/plain; charset=utf-8", "")
+                        .await;
                 };
                 let Some(host) = hostname(host).filter(|_| port == "443") else {
-                    return reply(&mut client, "403 Forbidden", "text/plain; charset=utf-8", "").await;
+                    return reply(&mut client, "403 Forbidden", "text/plain; charset=utf-8", "")
+                        .await;
                 };
+                let _ = system_mode;
                 timeout(config.route_timeout(), connect(&host, &Route::Direct))
                     .await
                     .ok()
                     .and_then(Result::ok)
-            } else {
-                if let Some(host) = target.rsplit_once(':').and_then(|(name, _)| hostname(name)) {
-                    report(format!(
-                        "CONNECT {host}:443  отклонён, домен отсутствует в routes.json."
-                    ));
-                }
-                return reply(&mut client, "403 Forbidden", "text/plain; charset=utf-8", "").await;
             };
             let Some(mut upstream) = upstream else {
                 return reply(&mut client, "502 Bad Gateway", "text/plain; charset=utf-8", "").await;
@@ -539,7 +535,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_unlisted_host_with_plain_text_403() {
+    async fn rejects_non_443_port_with_plain_text_403() {
         let config = Arc::new(Config {
             hosts: BTreeSet::from(["antigravity.google".to_owned()]),
             check_host: "antigravity.google".to_owned(),
@@ -553,7 +549,7 @@ mod tests {
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         client
-            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .write_all(b"CONNECT example.com:80 HTTP/1.1\r\nHost: example.com:80\r\n\r\n")
             .await
             .unwrap();
         let mut response = String::new();
