@@ -1,0 +1,10 @@
+/target/
+/bin/
+/.venv/
+/__pycache__/
+*.exe
+*.pdb
+*.log
+proxy-restore.json
+.DS_Store
+Thumbs.db

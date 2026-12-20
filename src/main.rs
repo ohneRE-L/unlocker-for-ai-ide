@@ -1,0 +1,128 @@
+use std::{io, path::PathBuf, sync::Arc};
+
+use antigravity_route::{
+    config::Config,
+    relay::{self, Reporter},
+    session::{self, LaunchOptions},
+};
+use clap::{Parser, Subcommand};
+use tokio::net::TcpListener;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Локальная маршрутизация HTTPS для Google Antigravity App"
+)]
+struct Cli {
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Option<Action>,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Запустить Antigravity с локальным прокси.
+    Launch {
+        #[arg(long)]
+        app: Option<PathBuf>,
+        /// Передать прокси процессам Antigravity через окружение.
+        #[arg(long)]
+        backend_proxy: bool,
+        /// Временно включить системный HTTPS-прокси Windows.
+        #[arg(long)]
+        system_proxy: bool,
+        /// Запустить тестовый резерв и имитацию недоступного основного прокси.
+        #[arg(long)]
+        demo: bool,
+    },
+    /// Проверить DNS и HTTPS через два настроенных маршрута.
+    Check,
+    /// Запустить прокси без Antigravity.
+    Serve {
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
+    #[cfg(windows)]
+    /// Восстановить настройки Windows после аварийного завершения.
+    RestoreProxy,
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(error) = run(Cli::parse()).await {
+        eprintln!("Ошибка. {error}");
+        std::process::exit(1);
+    }
+}
+
+async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let action = cli.command.unwrap_or(Action::Launch {
+        app: None,
+        backend_proxy: false,
+        system_proxy: false,
+        demo: false,
+    });
+    #[cfg(windows)]
+    if matches!(action, Action::RestoreProxy) {
+        let restored = antigravity_route::system_proxy::recover()?;
+        println!(
+            "{}",
+            if restored {
+                "Прокси Windows восстановлен."
+            } else {
+                "Журнал восстановления отсутствует."
+            }
+        );
+        return Ok(());
+    }
+
+    let path = match cli.config {
+        Some(path) => path,
+        None => std::env::current_exe()?.with_file_name("routes.json"),
+    };
+    let config = Arc::new(
+        Config::load(&path)
+            .map_err(|error| io::Error::other(format!("{} — {error}", path.display())))?,
+    );
+    let report: Reporter = Arc::new(|message| println!("{message}"));
+    match action {
+        Action::Check => session::check(config, report).await,
+        Action::Serve { port } => {
+            let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+            let address = listener.local_addr()?;
+            session::check_proxy_loop(address, &config)?;
+            println!("HTTP CONNECT: http://{address}");
+            println!("PAC: http://{address}/proxy.pac");
+            tokio::select! {
+                result = relay::serve(listener, config, false, report) => result?,
+                result = tokio::signal::ctrl_c() => result?,
+            }
+            Ok(())
+        }
+        Action::Launch {
+            app,
+            backend_proxy,
+            system_proxy,
+            demo,
+        } => {
+            session::launch(
+                config,
+                LaunchOptions {
+                    app,
+                    backend_proxy,
+                    system_proxy,
+                    demo,
+                },
+                report,
+                async {
+                    let _ = tokio::signal::ctrl_c().await;
+                },
+            )
+            .await?;
+            Ok(())
+        }
+        #[cfg(windows)]
+        Action::RestoreProxy => unreachable!(),
+    }
+}

@@ -1,0 +1,298 @@
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, copy_bidirectional},
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+    time::{Instant, timeout},
+};
+
+use crate::config::{Config, Route, connect_target, hostname};
+
+const HEADER_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_HEADER: usize = 16 * 1024;
+const MAX_CONNECTIONS: usize = 64;
+
+pub type Reporter = Arc<dyn Fn(String) + Send + Sync>;
+
+pub async fn serve(
+    listener: TcpListener,
+    config: Arc<Config>,
+    system_mode: bool,
+    report: Reporter,
+) -> io::Result<()> {
+    let local_address = listener.local_addr()?;
+    let pac = Arc::new(pac_script(local_address, &config));
+    let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let (client, _) = listener.accept().await?;
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let config = Arc::clone(&config);
+        let pac = Arc::clone(&pac);
+        let report = Arc::clone(&report);
+        tokio::spawn(async move {
+            let _slot = slot;
+            let _ = handle(client, &pac, &config, system_mode, &report).await;
+        });
+    }
+}
+
+pub fn pac_script(address: SocketAddr, config: &Config) -> String {
+    let hosts = serde_json::to_string(&config.hosts).expect("DNS names serialize as JSON strings");
+    format!(
+        r#"function FindProxyForURL(url, host) {{
+  var scheme = url.slice(0, url.indexOf(":")).toLowerCase();
+  if (scheme !== "https" && scheme !== "wss") return "DIRECT";
+  var hosts = {hosts};
+  host = host.toLowerCase().replace(/\.$/, "");
+  for (var i = 0; i < hosts.length; i++) {{
+    if (hosts[i] === host) return "PROXY {address}";
+  }}
+  return "DIRECT";
+}}"#
+    )
+}
+
+async fn handle(
+    client: TcpStream,
+    pac: &str,
+    config: &Config,
+    system_mode: bool,
+    report: &Reporter,
+) -> io::Result<()> {
+    let mut client = BufReader::new(client);
+    let header = timeout(HEADER_TIMEOUT, read_headers(&mut client)).await??;
+    let mut fields = [httparse::EMPTY_HEADER; 64];
+    let mut request = httparse::Request::new(&mut fields);
+    if !matches!(request.parse(&header), Ok(httparse::Status::Complete(_))) {
+        return reply(&mut client, "400 Bad Request", "text/plain; charset=utf-8", "").await;
+    }
+    match (request.method, request.path) {
+        (Some("GET"), Some("/proxy.pac")) => {
+            reply(&mut client, "200 OK", "application/x-ns-proxy-autoconfig", pac).await
+        }
+        (Some("CONNECT"), Some(target)) => {
+            let upstream = if let Some(host) = connect_target(target, &config.hosts) {
+                pick_route(&host, config, report).await
+            } else if system_mode {
+                let Some((host, port)) = target.rsplit_once(':') else {
+                    return reply(&mut client, "403 Forbidden", "text/plain; charset=utf-8", "").await;
+                };
+                let Some(host) = hostname(host).filter(|_| port == "443") else {
+                    return reply(&mut client, "403 Forbidden", "text/plain; charset=utf-8", "").await;
+                };
+                timeout(config.route_timeout(), connect(&host, &Route::Direct))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            } else {
+                if let Some(host) = target.rsplit_once(':').and_then(|(name, _)| hostname(name)) {
+                    report(format!(
+                        "CONNECT {host}:443  отклонён, домен отсутствует в routes.json."
+                    ));
+                }
+                return reply(&mut client, "403 Forbidden", "text/plain; charset=utf-8", "").await;
+            };
+            let Some(mut upstream) = upstream else {
+                return reply(&mut client, "502 Bad Gateway", "text/plain; charset=utf-8", "").await;
+            };
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            copy_bidirectional(&mut client, &mut upstream).await?;
+            Ok(())
+        }
+        _ => reply(&mut client, "405 Method Not Allowed", "text/plain; charset=utf-8", "").await,
+    }
+}
+
+async fn pick_route(
+    host: &str,
+    config: &Config,
+    report: &Reporter,
+) -> Option<BufReader<TcpStream>> {
+    for (index, route) in config.routes.iter().enumerate() {
+        let started = Instant::now();
+        let result = timeout(config.route_timeout(), connect(host, route)).await;
+        let elapsed = started.elapsed().as_millis();
+        let label = route.label();
+        match result {
+            Ok(Ok(stream)) => {
+                report(format!(
+                    "{host}:443  маршрут {} ({label})  открыт, {elapsed} мс",
+                    index + 1
+                ));
+                return Some(stream);
+            }
+            Ok(Err(error)) => report(format!(
+                "{host}:443  маршрут {} ({label})  {error}",
+                index + 1
+            )),
+            Err(_) => report(format!(
+                "{host}:443  маршрут {} ({label})  тайм-аут",
+                index + 1
+            )),
+        }
+    }
+    None
+}
+
+async fn connect(host: &str, route: &Route) -> io::Result<BufReader<TcpStream>> {
+    match route {
+        Route::Direct => Ok(BufReader::new(TcpStream::connect((host, 443)).await?)),
+        Route::HttpProxy { address } => {
+            let mut upstream = BufReader::new(TcpStream::connect(address).await?);
+            let request = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
+            upstream.write_all(request.as_bytes()).await?;
+            let header = read_headers(&mut upstream).await?;
+            let mut fields = [httparse::EMPTY_HEADER; 64];
+            let mut response = httparse::Response::new(&mut fields);
+            if !matches!(response.parse(&header), Ok(httparse::Status::Complete(_))) {
+                return Err(io::Error::other("некорректный ответ HTTP-прокси"));
+            }
+            if !matches!(response.code, Some(200..=299)) {
+                return Err(io::Error::other(format!(
+                    "HTTP-прокси отклонил CONNECT, код {}",
+                    response.code.unwrap_or(0)
+                )));
+            }
+            Ok(upstream)
+        }
+    }
+}
+
+async fn reply(
+    client: &mut BufReader<TcpStream>,
+    status: &str,
+    content_type: &str,
+    content: &str,
+) -> io::Result<()> {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{content}",
+        content.len()
+    );
+    client.write_all(response.as_bytes()).await
+}
+
+async fn read_headers(stream: &mut BufReader<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
+    let mut headers = Vec::new();
+    loop {
+        let available = stream.fill_buf().await?;
+        if available.is_empty() {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        let mut used = 0;
+        for &byte in available {
+            if headers.len() == MAX_HEADER {
+                return Err(io::Error::other("слишком большой HTTP-заголовок"));
+            }
+            headers.push(byte);
+            used += 1;
+            if headers.ends_with(b"\r\n\r\n") {
+                stream.consume(used);
+                return Ok(headers);
+            }
+        }
+        stream.consume(used);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn rejects_unlisted_host_with_plain_text_403() {
+        let config = Arc::new(Config {
+            hosts: BTreeSet::from(["antigravity.google".to_owned()]),
+            check_host: "antigravity.google".to_owned(),
+            timeout_seconds: 2,
+            routes: vec![Route::Direct],
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, config, false, Arc::new(|_| {})));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).await.unwrap();
+        assert!(response.starts_with("HTTP/1.1 403 Forbidden"));
+        assert!(response.contains("Content-Type: text/plain; charset=utf-8"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fails_over_to_backup_proxy_when_primary_rejects() {
+        let primary = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let primary_addr = primary.local_addr().unwrap();
+        let primary_task = tokio::spawn(async move {
+            let (mut socket, _) = primary.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let backup = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let backup_addr = backup.local_addr().unwrap();
+        let backup_task = tokio::spawn(async move {
+            let (mut socket, _) = backup.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = socket.read(&mut buf).await;
+            socket
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let mut payload = [0u8; 4];
+            socket.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"ping");
+            socket.write_all(b"pong").await.unwrap();
+        });
+
+        let config = Arc::new(Config {
+            hosts: BTreeSet::from(["antigravity.google".to_owned()]),
+            check_host: "antigravity.google".to_owned(),
+            timeout_seconds: 2,
+            routes: vec![
+                Route::HttpProxy {
+                    address: primary_addr.to_string(),
+                },
+                Route::HttpProxy {
+                    address: backup_addr.to_string(),
+                },
+            ],
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve(listener, config, false, Arc::new(|_| {})));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"CONNECT antigravity.google:443 HTTP/1.1\r\nHost: antigravity.google:443\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut head = [0u8; 39];
+        client.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+        client.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong");
+
+        primary_task.await.unwrap();
+        backup_task.await.unwrap();
+        server.abort();
+    }
+}

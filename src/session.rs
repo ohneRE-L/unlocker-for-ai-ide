@@ -1,0 +1,269 @@
+use std::{
+    future::Future,
+    io,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+
+use tokio::{
+    net::{TcpListener, TcpSocket, lookup_host},
+    process::Command,
+    time::timeout,
+};
+
+use crate::{
+    config::{Config, Route},
+    relay::{self, Reporter},
+};
+
+#[derive(Default)]
+pub struct LaunchOptions {
+    pub app: Option<PathBuf>,
+    pub backend_proxy: bool,
+    pub system_proxy: bool,
+    pub demo: bool,
+}
+
+pub async fn launch(
+    config: Arc<Config>,
+    options: LaunchOptions,
+    report: Reporter,
+    stop: impl Future<Output = ()>,
+) -> io::Result<()> {
+    let LaunchOptions {
+        app,
+        backend_proxy,
+        system_proxy,
+        demo,
+    } = options;
+    let app = app.or_else(find_app).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "Укажите путь к Antigravity через launch --app.",
+        )
+    })?;
+    if !app.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Файл приложения отсутствует: {}", app.display()),
+        ));
+    }
+    let app = std::path::absolute(app)?;
+    ensure_closed(&app).await?;
+
+    let demo = if demo {
+        Some(DemoRoutes::start(&config, &report).await?)
+    } else {
+        None
+    };
+    let config = match &demo {
+        Some(demo) => Arc::clone(&demo.config),
+        None => config,
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let address = listener.local_addr()?;
+    check_proxy_loop(address, &config)?;
+    #[cfg(windows)]
+    let lease = if system_proxy {
+        Some(crate::system_proxy::Lease::activate(address)?)
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    if system_proxy {
+        return Err(io::Error::other("Системный режим доступен в Windows."));
+    }
+
+    let pac = format!("http://{address}/proxy.pac");
+    let mut command = Command::new(app);
+    command
+        .arg(format!("--proxy-pac-url={pac}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if backend_proxy || system_proxy {
+        command
+            .env("HTTPS_PROXY", format!("http://{address}"))
+            .env("AGY_LLM_GATEWAY_PROXY_URL", format!("http://{address}"))
+            .env("NO_PROXY", "localhost,127.0.0.1,::1");
+    }
+    let mut child = command.spawn()?;
+    report(format!("Antigravity запущен. PAC: {pac}"));
+    if backend_proxy || system_proxy {
+        report("Прокси задан для сетевого процесса Antigravity на время сеанса.".into());
+    }
+    if system_proxy {
+        report("Системный HTTPS-прокси Windows включён на время сеанса.".into());
+    }
+
+    let result = tokio::select! {
+        result = relay::serve(listener, config, system_proxy, report.clone()) => result,
+        _ = stop => {
+            report("Локальный прокси остановлен. Перезапустите Antigravity для обычного режима.".into());
+            Ok(())
+        }
+        result = child.wait() => {
+            match result {
+                Ok(status) if status.success() => Ok(()),
+                Ok(status) => Err(io::Error::other(format!("Antigravity завершил работу. {status}"))),
+                Err(error) => Err(error),
+            }
+        }
+    };
+    #[cfg(windows)]
+    if let Some(lease) = lease {
+        lease.restore()?;
+        report("Настройки HTTPS-прокси Windows восстановлены.".into());
+    }
+    result
+}
+
+struct DemoRoutes {
+    config: Arc<Config>,
+    _refused: TcpSocket,
+    reserve: tokio::task::JoinHandle<io::Result<()>>,
+}
+
+impl DemoRoutes {
+    async fn start(config: &Config, report: &Reporter) -> io::Result<Self> {
+        let refused = TcpSocket::new_v4()?;
+        refused.bind(SocketAddr::from(([127, 0, 0, 1], 0)))?;
+        let primary = refused.local_addr()?;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let backup = listener.local_addr()?;
+        let mut reserve_config = config.clone();
+        reserve_config.routes = vec![Route::Direct];
+        let reserve = tokio::spawn(relay::serve(
+            listener,
+            Arc::new(reserve_config),
+            false,
+            Arc::new(|_| {}),
+        ));
+        let config = config
+            .clone()
+            .with_route_fields(&primary.to_string(), &backup.to_string())?;
+        report(format!(
+            "Демонстрация отказа. Основной {primary} не принимает соединения."
+        ));
+        report(format!(
+            "Резерв {backup} — отдельный HTTP-прокси с обычным выходом в интернет."
+        ));
+        Ok(Self {
+            config: Arc::new(config),
+            _refused: refused,
+            reserve,
+        })
+    }
+}
+
+impl Drop for DemoRoutes {
+    fn drop(&mut self) {
+        self.reserve.abort();
+    }
+}
+
+pub async fn check(
+    config: Arc<Config>,
+    report: Reporter,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let host = &config.check_host;
+    let dns = timeout(config.route_timeout(), lookup_host((host.as_str(), 443))).await;
+    match dns {
+        Ok(Ok(addresses)) => {
+            let addresses = addresses
+                .map(|address| address.ip().to_string())
+                .collect::<Vec<_>>();
+            report(format!("Системный DNS: {host} → {}", addresses.join(", ")));
+        }
+        Ok(Err(error)) => report(format!("Системный DNS: {error}")),
+        Err(_) => report("Системный DNS: тайм-аут".into()),
+    }
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let address = listener.local_addr()?;
+    check_proxy_loop(address, &config)?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(reqwest::Proxy::all(format!("http://{address}"))?)
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(config.route_timeout() * config.routes.len() as u32 + Duration::from_secs(12))
+        .build()?;
+    let request = client.head(format!("https://{host}/")).send();
+    tokio::select! {
+        result = relay::serve(listener, Arc::clone(&config), false, report.clone()) => result?,
+        response = request => {
+            let response = response?;
+            report(format!("HTTPS через прокси: {host} → HTTP {}", response.status().as_u16()));
+        }
+    }
+    Ok(())
+}
+
+pub fn check_proxy_loop(address: SocketAddr, config: &Config) -> io::Result<()> {
+    for route in &config.routes {
+        if let Route::HttpProxy { address: proxy } = route {
+            let (host, port) = proxy.rsplit_once(':').expect("validated proxy address");
+            if port.parse::<u16>().ok() == Some(address.port())
+                && (host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .parse::<std::net::Ipv4Addr>()
+                        .is_ok_and(|addr| addr.is_loopback()))
+            {
+                return Err(io::Error::other(
+                    "Маршрут указывает на этот же локальный прокси.",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn find_app() -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+        .join("Programs")
+        .join("antigravity")
+        .join("Antigravity.exe");
+    path.is_file().then_some(path)
+}
+
+#[cfg(not(windows))]
+fn find_app() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(windows)]
+async fn ensure_closed(app: &Path) -> io::Result<()> {
+    let name = app.file_name().unwrap_or_default().to_string_lossy();
+    let tasklist =
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join("System32")
+            .join("tasklist.exe");
+    let output = Command::new(tasklist)
+        .args(["/FI", &format!("IMAGENAME eq {name}"), "/FO", "CSV", "/NH"])
+        .output()
+        .await?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            "Не удалось проверить запущенные экземпляры Antigravity.",
+        ));
+    }
+    let prefix = format!("\"{}\",", name.to_ascii_lowercase());
+    if String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .any(|line| line.to_ascii_lowercase().starts_with(&prefix))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "Закройте уже запущенный Antigravity, чтобы новый сеанс получил настройки маршрута.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+async fn ensure_closed(_app: &Path) -> io::Result<()> {
+    Ok(())
+}

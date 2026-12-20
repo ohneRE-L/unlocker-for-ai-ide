@@ -1,0 +1,19 @@
+{
+  "hosts": [
+    "antigravity.google",
+    "accounts.google.com",
+    "oauth2.googleapis.com",
+    "www.googleapis.com",
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    "aicode.googleapis.com",
+    "businessaicode.googleapis.com",
+    "generativelanguage.googleapis.com",
+    "antigravity-hub-auto-updater-974169037036.us-central1.run.app"
+  ],
+  "check_host": "antigravity.google",
+  "timeout_seconds": 5,
+  "routes": [
+    { "type": "direct" }
+  ]
+}
