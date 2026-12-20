@@ -12,7 +12,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-use crate::config::{Config, Route, connect_target, hostname, split_http_proxy};
+use crate::config::{Config, Route, connect_target, hostname, split_http_proxy, split_proxy_auth};
 
 const HEADER_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_HEADER: usize = 16 * 1024;
@@ -230,18 +230,55 @@ async fn connect(host: &str, route: &Route) -> io::Result<BufReader<TcpStream>> 
             Ok(upstream)
         }
         Route::Socks5 { address } => {
+            let (endpoint, auth) = split_proxy_auth(address).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "некорректный адрес SOCKS5-прокси")
+            })?;
             let host_bytes = host.as_bytes();
-            let host_len = u8::try_from(host_bytes.len())
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "слишком длинное имя хоста"))?;
-            let mut upstream = BufReader::new(TcpStream::connect(address).await?);
-            // RFC 1928 greeting: VER=5, NMETHODS=1, METHOD=0 (no auth)
-            upstream.write_all(&[0x05, 0x01, 0x00]).await?;
-            let mut method_reply = [0u8; 2];
-            upstream.read_exact(&mut method_reply).await?;
-            if method_reply != [0x05, 0x00] {
-                return Err(io::Error::other(
-                    "SOCKS5-прокси не поддерживает подключение без авторизации",
-                ));
+            let host_len = u8::try_from(host_bytes.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "слишком длинное имя хоста")
+            })?;
+            let mut upstream = BufReader::new(TcpStream::connect(endpoint).await?);
+            if let Some((user, pass)) = auth {
+                // RFC 1928 greeting offering method 0x02 (username/password)
+                upstream.write_all(&[0x05, 0x01, 0x02]).await?;
+                let mut method_reply = [0u8; 2];
+                upstream.read_exact(&mut method_reply).await?;
+                if method_reply != [0x05, 0x02] {
+                    return Err(io::Error::other(
+                        "SOCKS5-прокси не принял авторизацию по логину и паролю",
+                    ));
+                }
+                let u_bytes = user.as_bytes();
+                let p_bytes = pass.as_bytes();
+                let u_len = u8::try_from(u_bytes.len()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "логин SOCKS5 длиннее 255 байт")
+                })?;
+                let p_len = u8::try_from(p_bytes.len()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "пароль SOCKS5 длиннее 255 байт")
+                })?;
+                // RFC 1929 subnegotiation: VER=1, ULEN, UNAME, PLEN, PASSWD
+                let mut auth_req = Vec::with_capacity(3 + u_bytes.len() + p_bytes.len());
+                auth_req.push(0x01);
+                auth_req.push(u_len);
+                auth_req.extend_from_slice(u_bytes);
+                auth_req.push(p_len);
+                auth_req.extend_from_slice(p_bytes);
+                upstream.write_all(&auth_req).await?;
+                let mut auth_reply = [0u8; 2];
+                upstream.read_exact(&mut auth_reply).await?;
+                if auth_reply[1] != 0x00 {
+                    return Err(io::Error::other("SOCKS5-прокси отклонил логин или пароль"));
+                }
+            } else {
+                // RFC 1928 greeting: VER=5, NMETHODS=1, METHOD=0 (no auth)
+                upstream.write_all(&[0x05, 0x01, 0x00]).await?;
+                let mut method_reply = [0u8; 2];
+                upstream.read_exact(&mut method_reply).await?;
+                if method_reply != [0x05, 0x00] {
+                    return Err(io::Error::other(
+                        "SOCKS5-прокси не поддерживает подключение без авторизации",
+                    ));
+                }
             }
             // CONNECT request: VER=5, CMD=1, RSV=0, ATYP=3 (domain), LEN, DOMAIN, PORT=443
             let mut req = Vec::with_capacity(7 + host_bytes.len());
@@ -436,6 +473,60 @@ mod tests {
             "antigravity.google",
             &Route::Socks5 {
                 address: socks_addr.to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut pong = [0u8; 4];
+        stream.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"pong");
+        socks_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks5_route_performs_rfc1929_userpass_auth() {
+        let socks = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let socks_addr = socks.local_addr().unwrap();
+        let socks_task = tokio::spawn(async move {
+            let (mut socket, _) = socks.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            socket.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [0x05, 0x01, 0x02]);
+            socket.write_all(&[0x05, 0x02]).await.unwrap();
+
+            let mut ver_ulen = [0u8; 2];
+            socket.read_exact(&mut ver_ulen).await.unwrap();
+            assert_eq!(ver_ulen, [0x01, 3]);
+            let mut user = [0u8; 3];
+            socket.read_exact(&mut user).await.unwrap();
+            assert_eq!(&user, b"bob");
+            let plen = socket.read_u8().await.unwrap();
+            assert_eq!(plen, 6);
+            let mut pass = [0u8; 6];
+            socket.read_exact(&mut pass).await.unwrap();
+            assert_eq!(&pass, b"s3cr3t");
+            socket.write_all(&[0x01, 0x00]).await.unwrap();
+
+            let mut head = [0u8; 5];
+            socket.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head[..4], &[0x05, 0x01, 0x00, 0x03]);
+            let mut rest = vec![0u8; head[4] as usize + 2];
+            socket.read_exact(&mut rest).await.unwrap();
+            socket
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x00])
+                .await
+                .unwrap();
+            let mut ping = [0u8; 4];
+            socket.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"ping");
+            socket.write_all(b"pong").await.unwrap();
+        });
+
+        let mut stream = connect(
+            "antigravity.google",
+            &Route::Socks5 {
+                address: format!("bob:s3cr3t@{socks_addr}"),
             },
         )
         .await

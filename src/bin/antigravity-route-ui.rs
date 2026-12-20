@@ -11,9 +11,9 @@ mod desktop {
     };
 
     use antigravity_route::{
-        config::{Config, split_http_proxy},
+        config::{Config, split_http_proxy, split_proxy_auth},
         relay::Reporter,
-        session::{self, LaunchOptions},
+        session::{self, ClientProfile, LaunchOptions},
         system_proxy,
     };
     use eframe::egui::{
@@ -41,6 +41,8 @@ mod desktop {
         Launch,
         Check,
         Demo,
+        FlushDns,
+        CheckUpdate,
     }
 
     enum Update {
@@ -64,14 +66,15 @@ mod desktop {
     struct Desktop {
         config: Option<Config>,
         config_path: Option<PathBuf>,
-        primary: String,
-        backup: String,
+        routes: Vec<String>,
+        client: ClientProfile,
         hide_passwords: bool,
         timeout_input: String,
         app_path: String,
         hosts_text: String,
         check_host: String,
         windows_proxy: bool,
+        autostart: bool,
         status: &'static str,
         status_color: Color32,
         journal: VecDeque<String>,
@@ -90,14 +93,15 @@ mod desktop {
                 config_path: std::env::current_exe()
                     .ok()
                     .map(|path| path.with_file_name("routes.json")),
-                primary: String::new(),
-                backup: String::new(),
+                routes: vec!["direct".to_owned()],
+                client: ClientProfile::App,
                 hide_passwords: false,
                 timeout_input: "5".to_owned(),
                 app_path: String::new(),
                 hosts_text: String::new(),
                 check_host: String::new(),
                 windows_proxy: true,
+                autostart: system_proxy::autostart_enabled(),
                 status: "Готов к запуску",
                 status_color: GREEN,
                 journal: VecDeque::new(),
@@ -108,9 +112,10 @@ mod desktop {
             };
             match config {
                 Ok(config) => {
-                    let mut routes = config.routes.iter();
-                    app.primary = routes.next().map_or_else(String::new, |route| route.label());
-                    app.backup = routes.next().map_or_else(String::new, |route| route.label());
+                    app.routes = config.routes.iter().map(|route| route.label()).collect();
+                    if app.routes.is_empty() {
+                        app.routes.push("direct".to_owned());
+                    }
                     app.timeout_input = config.timeout_seconds.to_string();
                     app.hosts_text = config
                         .hosts
@@ -145,7 +150,7 @@ mod desktop {
                 .map(str::to_owned)
                 .collect();
             config.check_host = self.check_host.trim().to_owned();
-            config.with_route_fields(&self.primary, &self.backup)
+            config.with_routes(&self.routes)
         }
 
         fn host_count(&self) -> usize {
@@ -161,7 +166,7 @@ mod desktop {
                 return;
             };
             let config = match operation {
-                Operation::Demo => Ok(base_config),
+                Operation::Demo | Operation::FlushDns | Operation::CheckUpdate => Ok(base_config),
                 _ => self.build_config(),
             };
             let config = match config {
@@ -171,16 +176,21 @@ mod desktop {
                     return;
                 }
             };
-            self.journal.clear();
+            if matches!(operation, Operation::Launch | Operation::Check | Operation::Demo) {
+                self.journal.clear();
+            }
             self.status = match operation {
-                Operation::Launch => "Запускаю Antigravity",
+                Operation::Launch => "Запускаю клиент",
                 Operation::Check => "Проверяю маршруты",
                 Operation::Demo => "Тест отказа",
+                Operation::FlushDns => "Сбрасываю DNS",
+                Operation::CheckUpdate => "Проверяю обновления",
             };
             self.status_color = BLUE;
             let (stop, cancel) = oneshot::channel();
             let sender = self.sender.clone();
             let ctx = ctx.clone();
+            let client = self.client;
             let windows_proxy = self.windows_proxy;
             let app_override =
                 (!self.app_path.trim().is_empty()).then(|| PathBuf::from(self.app_path.trim()));
@@ -194,6 +204,7 @@ mod desktop {
                 let result = run_operation(
                     operation,
                     config,
+                    client,
                     app_override,
                     windows_proxy,
                     report,
@@ -330,7 +341,12 @@ mod desktop {
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Маршруты").size(17.0).strong().color(TEXT));
+                    ui.label(
+                        RichText::new(format!("Маршруты ({}/8)", self.routes.len()))
+                            .size(17.0)
+                            .strong()
+                            .color(TEXT),
+                    );
                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(!busy, Button::new("Сохранить"))
@@ -340,11 +356,11 @@ mod desktop {
                             self.save_routes();
                         }
                         if ui
-                            .add_enabled(!busy, Button::new("⇄ Поменять"))
-                            .on_hover_text("Поменять местами основной и резервный маршруты")
+                            .add_enabled(!busy && self.routes.len() < 8, Button::new("+ Добавить"))
+                            .on_hover_text("Добавить резервный маршрут (максимум 8)")
                             .clicked()
                         {
-                            std::mem::swap(&mut self.primary, &mut self.backup);
+                            self.routes.push(String::new());
                         }
                         let mask_label = if self.hide_passwords {
                             "Показать"
@@ -363,22 +379,63 @@ mod desktop {
                 ui.add_space(8.0);
 
                 ui.add_enabled_ui(!busy, |ui| {
-                    ui.columns(2, |cols| {
-                        route_box(
-                            &mut cols[0],
-                            "Основной маршрут",
-                            &mut self.primary,
-                            "user:pass@host:port или socks5://...",
-                            self.hide_passwords,
+                    let mut remove_idx: Option<usize> = None;
+                    let mut swap_pair: Option<(usize, usize)> = None;
+                    let count = self.routes.len();
+                    for idx in 0..count {
+                        let role = match idx {
+                            0 => "1 · Основной".to_owned(),
+                            _ => format!("{} · Резервный", idx + 1),
+                        };
+                        let (kind, kind_color) = route_kind_badge(&self.routes[idx]);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&role).small().strong().color(MUTED));
+                            badge(ui, kind, kind_color);
+                            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                                if count > 1
+                                    && ui
+                                        .small_button("×")
+                                        .on_hover_text("Удалить маршрут")
+                                        .clicked()
+                                {
+                                    remove_idx = Some(idx);
+                                }
+                                if idx + 1 < count
+                                    && ui
+                                        .small_button("↓")
+                                        .on_hover_text("Опустить ниже")
+                                        .clicked()
+                                {
+                                    swap_pair = Some((idx, idx + 1));
+                                }
+                                if idx > 0
+                                    && ui
+                                        .small_button("↑")
+                                        .on_hover_text("Поднять выше")
+                                        .clicked()
+                                {
+                                    swap_pair = Some((idx - 1, idx));
+                                }
+                            });
+                        });
+                        ui.add(
+                            TextEdit::singleline(&mut self.routes[idx])
+                                .password(self.hide_passwords)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text("host:port, user:pass@host:port, socks5://... или direct")
+                                .margin(egui::vec2(10.0, 7.0))
+                                .desired_width(ui.available_width()),
                         );
-                        route_box(
-                            &mut cols[1],
-                            "Резервный маршрут",
-                            &mut self.backup,
-                            "direct или второй прокси",
-                            self.hide_passwords,
-                        );
-                    });
+                        if idx + 1 < count {
+                            ui.add_space(4.0);
+                        }
+                    }
+                    if let Some((a, b)) = swap_pair {
+                        self.routes.swap(a, b);
+                    }
+                    if let Some(idx) = remove_idx {
+                        self.routes.remove(idx);
+                    }
 
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
@@ -393,7 +450,7 @@ mod desktop {
                         );
                         ui.label(RichText::new("·").small().color(DIM));
                         ui.label(
-                            RichText::new("socks5://host:port")
+                            RichText::new("socks5://user:pass@host:port")
                                 .small()
                                 .monospace()
                                 .color(MUTED),
@@ -406,16 +463,38 @@ mod desktop {
                     ui.separator();
                     ui.add_space(4.0);
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Клиент:").color(MUTED));
+                        egui::ComboBox::from_id_salt("client_profile")
+                            .selected_text(self.client.label())
+                            .show_ui(ui, |ui| {
+                                for profile in ClientProfile::ALL {
+                                    ui.selectable_value(&mut self.client, profile, profile.label());
+                                }
+                            });
+                        ui.add_space(8.0);
                         ui.checkbox(
                             &mut self.windows_proxy,
-                            RichText::new("Системный HTTPS-прокси Windows").color(TEXT),
+                            RichText::new("Системный прокси Windows").color(TEXT),
                         );
-                        ui.label(
-                            RichText::new("действует только на время сеанса")
-                                .small()
-                                .color(DIM),
-                        );
+                        if ui
+                            .checkbox(
+                                &mut self.autostart,
+                                RichText::new("Автозапуск").color(TEXT),
+                            )
+                            .changed()
+                        {
+                            if let Err(error) = system_proxy::set_autostart(self.autostart) {
+                                self.autostart = !self.autostart;
+                                self.show_error(format!("Не удалось изменить автозапуск: {error}"));
+                            } else {
+                                self.log(if self.autostart {
+                                    "Автозапуск Windows включён.".into()
+                                } else {
+                                    "Автозапуск Windows выключен.".into()
+                                });
+                            }
+                        }
                     });
 
                     ui.add_space(4.0);
@@ -444,7 +523,7 @@ mod desktop {
                             ui.add_space(4.0);
                             text_field(
                                 ui,
-                                "Путь к Antigravity.exe (пусто — автопоиск)",
+                                "Свой путь к исполняемому файлу (пусто — автопоиск)",
                                 &mut self.app_path,
                                 "C:\\...\\Antigravity.exe",
                             );
@@ -468,7 +547,7 @@ mod desktop {
         fn actions_bar(&mut self, ctx: &Context, ui: &mut Ui, can_start: bool) {
             ui.horizontal_wrapped(|ui| {
                 let start_button = Button::new(
-                    RichText::new("  Запустить Antigravity  ")
+                    RichText::new(format!("  Запустить {}  ", self.client.label()))
                         .color(BLUE_DARK)
                         .strong(),
                 )
@@ -484,11 +563,27 @@ mod desktop {
                     self.start(ctx, Operation::Check);
                 }
 
+                if ui
+                    .add_enabled(can_start, Button::new("Сбросить DNS").corner_radius(7))
+                    .on_hover_text("Выполнить ipconfig /flushdns")
+                    .clicked()
+                {
+                    self.start(ctx, Operation::FlushDns);
+                }
+
+                if ui
+                    .add_enabled(can_start, Button::new("Обновления").corner_radius(7))
+                    .on_hover_text("Проверить последний релиз на GitHub")
+                    .clicked()
+                {
+                    self.start(ctx, Operation::CheckUpdate);
+                }
+
                 let demo_button = Button::new("Тест отказа").corner_radius(7);
                 if ui
                     .add_enabled(can_start, demo_button)
                     .on_hover_text(
-                        "Запускает Antigravity с недоступным основным и встроенным резервным HTTP-прокси.",
+                        "Запускает клиент с недоступным основным и встроенным резервным HTTP-прокси.",
                     )
                     .clicked()
                 {
@@ -637,8 +732,15 @@ mod desktop {
             ("ПУСТО", DIM)
         } else if trimmed.eq_ignore_ascii_case("direct") {
             ("DIRECT", GREEN)
-        } else if trimmed.starts_with("socks5://") || trimmed.starts_with("SOCKS5://") {
-            ("SOCKS5", AMBER)
+        } else if let Some(rest) = trimmed
+            .strip_prefix("socks5://")
+            .or_else(|| trimmed.strip_prefix("SOCKS5://"))
+        {
+            match split_proxy_auth(rest) {
+                Some((_, Some(_))) => ("SOCKS5+AUTH", AMBER),
+                Some((_, None)) => ("SOCKS5", AMBER),
+                None => ("ПРОВЕРЬТЕ", RED),
+            }
         } else if let Some((_, auth)) = split_http_proxy(trimmed) {
             if auth.is_some() {
                 ("HTTP+AUTH", BLUE)
@@ -720,31 +822,6 @@ mod desktop {
             .inner_margin(Margin::same(16))
     }
 
-    fn route_box(
-        ui: &mut Ui,
-        label_text: &str,
-        value: &mut String,
-        hint: &str,
-        password: bool,
-    ) {
-        let (kind, kind_color) = route_kind_badge(value);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(label_text).strong().color(TEXT));
-            ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                badge(ui, kind, kind_color);
-            });
-        });
-        ui.add_space(2.0);
-        ui.add(
-            TextEdit::singleline(value)
-                .password(password)
-                .font(egui::TextStyle::Monospace)
-                .hint_text(hint)
-                .margin(egui::vec2(10.0, 8.0))
-                .desired_width(ui.available_width()),
-        );
-    }
-
     fn text_field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) {
         let label = ui.label(RichText::new(label).strong().color(TEXT));
         ui.add(
@@ -769,6 +846,7 @@ mod desktop {
     fn run_operation(
         operation: Operation,
         config: Arc<Config>,
+        client: ClientProfile,
         app: Option<PathBuf>,
         windows_proxy: bool,
         report: Reporter,
@@ -786,6 +864,7 @@ mod desktop {
                 Operation::Launch | Operation::Demo => {
                     let options = LaunchOptions {
                         app,
+                        client,
                         backend_proxy: true,
                         system_proxy: windows_proxy,
                         demo: matches!(operation, Operation::Demo),
@@ -799,6 +878,18 @@ mod desktop {
                         result = session::check(config, report) => result.map_err(|error| error.to_string()),
                         _ = stop => Ok(()),
                     }
+                }
+                Operation::FlushDns => {
+                    let msg = session::flush_dns().await.map_err(|error| error.to_string())?;
+                    report(msg);
+                    Ok(())
+                }
+                Operation::CheckUpdate => {
+                    let msg = session::check_update()
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    report(msg);
+                    Ok(())
                 }
             }
         })

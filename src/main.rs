@@ -3,7 +3,7 @@ use std::{io, path::PathBuf, sync::Arc};
 use antigravity_route::{
     config::Config,
     relay::{self, Reporter},
-    session::{self, LaunchOptions},
+    session::{self, ClientProfile, LaunchOptions},
 };
 use clap::{Parser, Subcommand};
 use tokio::net::TcpListener;
@@ -26,6 +26,9 @@ enum Action {
     Launch {
         #[arg(long)]
         app: Option<PathBuf>,
+        /// Профиль клиента: app, ide или vscode.
+        #[arg(long, default_value = "app")]
+        client: String,
         /// Передать прокси процессам Antigravity через окружение.
         #[arg(long)]
         backend_proxy: bool,
@@ -36,8 +39,12 @@ enum Action {
         #[arg(long)]
         demo: bool,
     },
-    /// Проверить DNS и HTTPS через два настроенных маршрута.
+    /// Проверить DNS и HTTPS через все настроенные маршруты.
     Check,
+    /// Очистить кэш системного DNS Windows.
+    FlushDns,
+    /// Проверить наличие новой версии на GitHub.
+    CheckUpdate,
     /// Запустить прокси без Antigravity.
     Serve {
         #[arg(long, default_value_t = 0)]
@@ -59,6 +66,7 @@ async fn main() {
 async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let action = cli.command.unwrap_or(Action::Launch {
         app: None,
+        client: "app".to_owned(),
         backend_proxy: false,
         system_proxy: false,
         demo: false,
@@ -74,6 +82,14 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "Журнал восстановления отсутствует."
             }
         );
+        return Ok(());
+    }
+    if matches!(action, Action::FlushDns) {
+        println!("{}", session::flush_dns().await?);
+        return Ok(());
+    }
+    if matches!(action, Action::CheckUpdate) {
+        println!("{}", session::check_update().await?);
         return Ok(());
     }
 
@@ -102,14 +118,17 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Action::Launch {
             app,
+            client,
             backend_proxy,
             system_proxy,
             demo,
         } => {
+            let client = ClientProfile::parse_cli(&client)?;
             session::launch(
                 config,
                 LaunchOptions {
                     app,
+                    client,
                     backend_proxy,
                     system_proxy,
                     demo,
@@ -122,6 +141,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             .await?;
             Ok(())
         }
+        Action::FlushDns | Action::CheckUpdate => unreachable!(),
         #[cfg(windows)]
         Action::RestoreProxy => unreachable!(),
     }

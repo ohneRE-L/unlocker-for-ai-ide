@@ -6,10 +6,11 @@
 
 ## Возможности
 
-- **Типы маршрутов:** `direct`, HTTP CONNECT (`host:port`, `http://user:pass@host:port` или `user:pass@host:port` с `Proxy-Authorization: Basic` и маскировкой пароля в логах) и SOCKS5 без авторизации (`socks5://host:port`).
+- **Типы маршрутов (до 8 в окне и `routes.json`):** `direct`, HTTP CONNECT (`host:port`, `user:pass@host:port`, `http://user:pass@host:port`) и SOCKS5 (`socks5://host:port`, `socks5://user:pass@host:port` по RFC 1928/1929) с маскировкой паролей в логах (`***@host:port`).
+- **Профили клиентов:** `Antigravity App`, `Antigravity IDE` и `VS Code` (автопоиск под Windows, macOS и Linux, флаг `--client app|ide|vscode`).
 - **Быстрое переключение:** после ошибки или тайм-аута маршрут временно пропускается на 30 секунд; если недоступны все, пробуются снова по порядку.
-- **Диагностика (`check`):** проверяет системный DNS и отдельно каждый настроенный маршрут (HTTP-статус и задержка в мс).
-- **Окно (`antigravity-route-ui.exe`):** настройка основного и резервного маршрутов, сохранение в `routes.json`, раскрывающийся блок «Дополнительные настройки» (`timeout_seconds`, `check_host`, путь к `Antigravity.exe`, список `hosts`), кнопка очистки и копирования журнала, тест отказа и восстановление системного прокси Windows.
+- **Диагностика и обслуживание:** `check` (DNS + каждый маршрут отдельно с HTTP-кодом и мс), `flush-dns` (`ipconfig /flushdns`), `check-update` (релизы GitHub) и автозапуск Windows (`HKCU\...\Run`).
+- **Окно (`antigravity-route-ui.exe`):** динамический список до 8 маршрутов (`+ Добавить`, `↑`/`↓`, `×`, `Скрыть/Показать`), цветные бейджи типа, выбор клиента, автозапуск, сохранение в `routes.json`, цветная моноширинная консоль журнала.
 
 Подробная схема и описание компонентов: [Архитектура.md](Архитектура.md).
 

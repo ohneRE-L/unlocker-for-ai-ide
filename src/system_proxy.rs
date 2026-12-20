@@ -16,6 +16,8 @@ use windows_sys::Win32::{
 };
 
 const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const AUTOSTART_NAME: &str = "AntigravityRoute";
 const BYPASS: &str = "<local>;localhost;127.*;[::1]";
 
 #[derive(Deserialize, Serialize)]
@@ -193,4 +195,31 @@ fn process_is_running(pid: u32) -> bool {
     }
     unsafe { CloseHandle(handle) };
     true
+}
+
+pub fn autostart_enabled() -> bool {
+    CURRENT_USER
+        .options()
+        .read()
+        .open(RUN_KEY)
+        .ok()
+        .and_then(|key| optional(key.get_string(AUTOSTART_NAME)).ok().flatten())
+        .is_some_and(|val| !val.is_empty())
+}
+
+pub fn set_autostart(enabled: bool) -> io::Result<()> {
+    let key = CURRENT_USER
+        .options()
+        .read()
+        .write()
+        .open(RUN_KEY)
+        .map_err(reg_error)?;
+    if enabled {
+        let exe = std::env::current_exe()?;
+        key.set_string(AUTOSTART_NAME, &format!("\"{}\"", exe.display()))
+            .map_err(reg_error)?;
+    } else {
+        remove_if_present(&key, AUTOSTART_NAME)?;
+    }
+    Ok(())
 }

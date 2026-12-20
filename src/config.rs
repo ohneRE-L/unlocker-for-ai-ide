@@ -22,7 +22,8 @@ impl Route {
     pub fn safe_label(&self) -> String {
         match self {
             Self::HttpProxy { address } => mask_proxy_address(address),
-            _ => self.label(),
+            Self::Socks5 { address } => format!("socks5://{}", mask_socks5_address(address)),
+            Self::Direct => "direct".to_owned(),
         }
     }
 
@@ -75,6 +76,16 @@ impl Config {
         fs::write(path, json)
     }
 
+    pub fn with_routes(mut self, values: &[String]) -> io::Result<Self> {
+        self.routes = values
+            .iter()
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(Route::parse_field)
+            .collect();
+        self.validate()
+    }
+
     pub fn with_route_fields(mut self, primary: &str, backup: &str) -> io::Result<Self> {
         let primary = primary.trim();
         if primary.is_empty() {
@@ -116,8 +127,10 @@ impl Config {
                     }
                 }
                 Route::Socks5 { address } => {
-                    if !is_valid_endpoint(address) {
-                        return Err(invalid("Для socks5 укажите адрес в формате host:port."));
+                    if split_proxy_auth(address).is_none() {
+                        return Err(invalid(
+                            "Для socks5 укажите host:port или user:pass@host:port.",
+                        ));
                     }
                 }
             }
@@ -141,13 +154,9 @@ fn is_valid_endpoint(address: &str) -> bool {
     })
 }
 
-/// Splits an HTTP proxy value (`host:port`, `user:pass@host:port`, or with `http://`)
-/// into `(endpoint, Option<(username, password)>)`.
-pub fn split_http_proxy(raw: &str) -> Option<(&str, Option<(&str, &str)>)> {
-    let raw = raw
-        .strip_prefix("http://")
-        .or_else(|| raw.strip_prefix("HTTP://"))
-        .unwrap_or(raw);
+/// Splits a proxy value (`host:port` or `user:pass@host:port`) into
+/// `(endpoint, Option<(username, password)>)`, rejecting CR/LF and empty usernames.
+pub fn split_proxy_auth(raw: &str) -> Option<(&str, Option<(&str, &str)>)> {
     let (auth, endpoint) = match raw.rsplit_once('@') {
         Some((userinfo, endpoint)) => {
             let (user, pass) = userinfo.split_once(':')?;
@@ -162,8 +171,26 @@ pub fn split_http_proxy(raw: &str) -> Option<(&str, Option<(&str, &str)>)> {
     is_valid_endpoint(endpoint).then_some((endpoint, auth))
 }
 
+/// Splits an HTTP proxy value (`host:port`, `user:pass@host:port`, or with `http://`)
+/// into `(endpoint, Option<(username, password)>)`.
+pub fn split_http_proxy(raw: &str) -> Option<(&str, Option<(&str, &str)>)> {
+    let raw = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("HTTP://"))
+        .unwrap_or(raw);
+    split_proxy_auth(raw)
+}
+
 pub fn mask_proxy_address(address: &str) -> String {
     match split_http_proxy(address) {
+        Some((endpoint, Some(_))) => format!("***@{endpoint}"),
+        Some((endpoint, None)) => endpoint.to_owned(),
+        None => address.to_owned(),
+    }
+}
+
+pub fn mask_socks5_address(address: &str) -> String {
+    match split_proxy_auth(address) {
         Some((endpoint, Some(_))) => format!("***@{endpoint}"),
         Some((endpoint, None)) => endpoint.to_owned(),
         None => address.to_owned(),
@@ -281,5 +308,25 @@ mod tests {
         assert!(base.clone().with_route_fields(":nopass@127.0.0.1:8080", "").is_err());
         assert!(base.clone().with_route_fields("user@127.0.0.1:8080", "").is_err());
         assert!(base.with_route_fields("user:pa\r\nss@127.0.0.1:8080", "").is_err());
+    }
+
+    #[test]
+    fn socks5_auth_parses_and_masks_password() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("routes.json");
+        let config = Config::load(&path).unwrap();
+        let updated = config
+            .with_route_fields("socks5://bob:s3cr3t@127.0.0.1:1080", "direct")
+            .unwrap();
+        assert_eq!(
+            updated.routes[0].safe_label(),
+            "socks5://***@127.0.0.1:1080"
+        );
+        let Route::Socks5 { ref address } = updated.routes[0] else {
+            panic!("expected socks5");
+        };
+        assert_eq!(
+            split_proxy_auth(address),
+            Some(("127.0.0.1:1080", Some(("bob", "s3cr3t"))))
+        );
     }
 }

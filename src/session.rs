@@ -15,13 +15,49 @@ use tokio::{
 };
 
 use crate::{
-    config::{Config, Route, split_http_proxy},
+    config::{Config, Route, split_http_proxy, split_proxy_auth},
     relay::{self, Reporter},
 };
+
+const GITHUB_RELEASE_API: &str =
+    "https://api.github.com/repos/ohneRE-L/unlocker-for-ai-ide/releases/latest";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClientProfile {
+    #[default]
+    App,
+    Ide,
+    VsCode,
+}
+
+impl ClientProfile {
+    pub const ALL: [Self; 3] = [Self::App, Self::Ide, Self::VsCode];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::App => "Antigravity App",
+            Self::Ide => "Antigravity IDE",
+            Self::VsCode => "VS Code",
+        }
+    }
+
+    pub fn parse_cli(value: &str) -> io::Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "app" | "antigravity" => Ok(Self::App),
+            "ide" | "antigravity-ide" => Ok(Self::Ide),
+            "vscode" | "code" => Ok(Self::VsCode),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Укажите --client app, ide или vscode.",
+            )),
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct LaunchOptions {
     pub app: Option<PathBuf>,
+    pub client: ClientProfile,
     pub backend_proxy: bool,
     pub system_proxy: bool,
     pub demo: bool,
@@ -35,14 +71,18 @@ pub async fn launch(
 ) -> io::Result<()> {
     let LaunchOptions {
         app,
+        client,
         backend_proxy,
         system_proxy,
         demo,
     } = options;
-    let app = app.or_else(find_app).ok_or_else(|| {
+    let app = app.or_else(|| find_client(client)).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "Укажите путь к Antigravity через launch --app.",
+            format!(
+                "Не найден {}. Укажите путь через --app.",
+                client.label()
+            ),
         )
     })?;
     if !app.is_file() {
@@ -242,7 +282,9 @@ pub fn check_proxy_loop(address: SocketAddr, config: &Config) -> io::Result<()> 
             Route::HttpProxy { address: proxy } => {
                 split_http_proxy(proxy).map(|(endpoint, _)| endpoint)
             }
-            Route::Socks5 { address: proxy } => Some(proxy.as_str()),
+            Route::Socks5 { address: proxy } => {
+                split_proxy_auth(proxy).map(|(endpoint, _)| endpoint)
+            }
         };
         if let Some(proxy) = endpoint {
             let (host, port) = proxy.rsplit_once(':').expect("validated proxy address");
@@ -262,17 +304,107 @@ pub fn check_proxy_loop(address: SocketAddr, config: &Config) -> io::Result<()> 
 }
 
 #[cfg(windows)]
-fn find_app() -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-        .join("Programs")
-        .join("antigravity")
-        .join("Antigravity.exe");
+pub fn find_client(client: ClientProfile) -> Option<PathBuf> {
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    let candidates: Vec<PathBuf> = match client {
+        ClientProfile::App => vec![local.join("Programs").join("antigravity").join("Antigravity.exe")],
+        ClientProfile::Ide => vec![
+            local.join("Programs").join("Antigravity IDE").join("Antigravity IDE.exe"),
+            local.join("Programs").join("Antigravity IDE").join("Antigravity.exe"),
+        ],
+        ClientProfile::VsCode => {
+            let mut list = vec![local.join("Programs").join("Microsoft VS Code").join("Code.exe")];
+            if let Some(pf) = std::env::var_os("ProgramFiles") {
+                list.push(PathBuf::from(pf).join("Microsoft VS Code").join("Code.exe"));
+            }
+            list
+        }
+    };
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+#[cfg(target_os = "macos")]
+pub fn find_client(client: ClientProfile) -> Option<PathBuf> {
+    let path = match client {
+        ClientProfile::App | ClientProfile::Ide => {
+            PathBuf::from("/Applications/Antigravity.app/Contents/MacOS/Antigravity")
+        }
+        ClientProfile::VsCode => {
+            PathBuf::from("/Applications/Visual Studio Code.app/Contents/MacOS/Electron")
+        }
+    };
     path.is_file().then_some(path)
 }
 
-#[cfg(not(windows))]
-fn find_app() -> Option<PathBuf> {
-    None
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn find_client(client: ClientProfile) -> Option<PathBuf> {
+    let candidates: &[&str] = match client {
+        ClientProfile::App | ClientProfile::Ide => &["/usr/bin/antigravity", "/opt/antigravity/antigravity"],
+        ClientProfile::VsCode => &["/usr/bin/code", "/snap/bin/code"],
+    };
+    candidates.iter().map(PathBuf::from).find(|p| p.is_file())
+}
+
+pub async fn flush_dns() -> io::Result<String> {
+    #[cfg(windows)]
+    {
+        let ipconfig =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+                .join("System32")
+                .join("ipconfig.exe");
+        let output = Command::new(ipconfig).arg("/flushdns").output().await?;
+        if !output.status.success() {
+            return Err(io::Error::other("Не удалось очистить кэш DNS."));
+        }
+        Ok("Кэш системного DNS Windows очищен (ipconfig /flushdns).".to_owned())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(io::Error::other(
+            "Сброс DNS через кнопку доступен только в Windows.",
+        ))
+    }
+}
+
+pub async fn check_update() -> Result<String, Box<dyn std::error::Error>> {
+    let current = env!("CARGO_PKG_VERSION");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()?;
+    let response = client
+        .get(GITHUB_RELEASE_API)
+        .header("User-Agent", format!("antigravity-route/{current}"))
+        .send()
+        .await?;
+    if response.status().as_u16() == 404 {
+        return Ok(format!(
+            "Текущая версия: v{current}. Релизы на GitHub пока не опубликованы."
+        ));
+    }
+    if !response.status().is_success() {
+        return Err(io::Error::other(format!(
+            "GitHub API вернул HTTP {}.",
+            response.status().as_u16()
+        ))
+        .into());
+    }
+    let body: serde_json::Value = serde_json::from_str(&response.text().await?)?;
+    let tag = body
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("неизвестно");
+    let url = body
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/ohneRE-L/unlocker-for-ai-ide/releases");
+    let normalized = tag.trim_start_matches('v');
+    if normalized == current {
+        Ok(format!("У вас актуальная версия v{current}."))
+    } else {
+        Ok(format!(
+            "Доступно обновление: {tag} (текущая v{current}) — {url}"
+        ))
+    }
 }
 
 #[cfg(windows)]
