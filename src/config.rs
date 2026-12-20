@@ -19,7 +19,15 @@ impl Route {
         }
     }
 
+    pub fn safe_label(&self) -> String {
+        match self {
+            Self::HttpProxy { address } => mask_proxy_address(address),
+            _ => self.label(),
+        }
+    }
+
     pub fn parse_field(value: &str) -> Self {
+        let value = value.trim();
         if value.eq_ignore_ascii_case("direct") {
             Self::Direct
         } else if let Some(address) = value
@@ -30,8 +38,12 @@ impl Route {
                 address: address.trim().to_owned(),
             }
         } else {
+            let address = value
+                .strip_prefix("http://")
+                .or_else(|| value.strip_prefix("HTTP://"))
+                .unwrap_or(value);
             Self::HttpProxy {
-                address: value.trim().to_owned(),
+                address: address.trim().to_owned(),
             }
         }
     }
@@ -94,19 +106,19 @@ impl Config {
             return Err(invalid("Укажите от одного до восьми маршрутов."));
         }
         for route in &self.routes {
-            if let Route::HttpProxy { address } | Route::Socks5 { address } = route {
-                let endpoint = address.rsplit_once(':').and_then(|(host, port)| {
-                    let is_host = hostname(host).is_some()
-                        || host
-                            .strip_prefix('[')
-                            .and_then(|host| host.strip_suffix(']'))
-                            .is_some_and(|host| host.parse::<std::net::Ipv6Addr>().is_ok());
-                    port.parse::<u16>().ok().filter(|port| is_host && *port > 0)
-                });
-                if endpoint.is_none() {
-                    return Err(invalid(
-                        "Для http_proxy и socks5 укажите адрес в формате host:port.",
-                    ));
+            match route {
+                Route::Direct => {}
+                Route::HttpProxy { address } => {
+                    if split_http_proxy(address).is_none() {
+                        return Err(invalid(
+                            "Для http_proxy укажите host:port или user:pass@host:port.",
+                        ));
+                    }
+                }
+                Route::Socks5 { address } => {
+                    if !is_valid_endpoint(address) {
+                        return Err(invalid("Для socks5 укажите адрес в формате host:port."));
+                    }
                 }
             }
         }
@@ -115,6 +127,46 @@ impl Config {
 
     pub fn route_timeout(&self) -> Duration {
         Duration::from_secs(self.timeout_seconds)
+    }
+}
+
+fn is_valid_endpoint(address: &str) -> bool {
+    address.rsplit_once(':').is_some_and(|(host, port)| {
+        let is_host = hostname(host).is_some()
+            || host
+                .strip_prefix('[')
+                .and_then(|host| host.strip_suffix(']'))
+                .is_some_and(|host| host.parse::<std::net::Ipv6Addr>().is_ok());
+        port.parse::<u16>().is_ok_and(|port| is_host && port > 0)
+    })
+}
+
+/// Splits an HTTP proxy value (`host:port`, `user:pass@host:port`, or with `http://`)
+/// into `(endpoint, Option<(username, password)>)`.
+pub fn split_http_proxy(raw: &str) -> Option<(&str, Option<(&str, &str)>)> {
+    let raw = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("HTTP://"))
+        .unwrap_or(raw);
+    let (auth, endpoint) = match raw.rsplit_once('@') {
+        Some((userinfo, endpoint)) => {
+            let (user, pass) = userinfo.split_once(':')?;
+            let has_ctl = |s: &str| s.bytes().any(|b| b == b'\r' || b == b'\n');
+            if user.is_empty() || has_ctl(user) || has_ctl(pass) {
+                return None;
+            }
+            (Some((user, pass)), endpoint)
+        }
+        None => (None, raw),
+    };
+    is_valid_endpoint(endpoint).then_some((endpoint, auth))
+}
+
+pub fn mask_proxy_address(address: &str) -> String {
+    match split_http_proxy(address) {
+        Some((endpoint, Some(_))) => format!("***@{endpoint}"),
+        Some((endpoint, None)) => endpoint.to_owned(),
+        None => address.to_owned(),
     }
 }
 
@@ -207,5 +259,27 @@ mod tests {
         );
         assert_eq!(updated.routes[0].label(), "socks5://127.0.0.1:1080");
         assert_eq!(updated.routes[1], Route::Direct);
+    }
+
+    #[test]
+    fn http_proxy_auth_parses_and_masks_password() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("routes.json");
+        let config = Config::load(&path).unwrap();
+        let updated = config
+            .with_route_fields("http://alice:p@ss:word@proxy.example.com:8080", "direct")
+            .unwrap();
+        let Route::HttpProxy { ref address } = updated.routes[0] else {
+            panic!("expected http_proxy");
+        };
+        assert_eq!(
+            split_http_proxy(address),
+            Some(("proxy.example.com:8080", Some(("alice", "p@ss:word"))))
+        );
+        assert_eq!(updated.routes[0].safe_label(), "***@proxy.example.com:8080");
+
+        let base = Config::load(&path).unwrap();
+        assert!(base.clone().with_route_fields(":nopass@127.0.0.1:8080", "").is_err());
+        assert!(base.clone().with_route_fields("user@127.0.0.1:8080", "").is_err());
+        assert!(base.with_route_fields("user:pa\r\nss@127.0.0.1:8080", "").is_err());
     }
 }

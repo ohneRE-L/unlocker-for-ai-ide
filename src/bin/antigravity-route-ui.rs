@@ -313,18 +313,18 @@ mod desktop {
                             &mut cols[0],
                             "Основной",
                             &mut self.primary,
-                            "host:port, socks5://host:port или direct",
+                            "user:pass@host:port, socks5://host:port или direct",
                         );
                         route_field(
                             &mut cols[1],
                             "Резервный",
                             &mut self.backup,
-                            "host:port, socks5://host:port или direct",
+                            "user:pass@host:port, socks5://host:port или direct",
                         );
                     });
                     ui.label(
                         RichText::new(
-                            "Поддерживаются HTTP-прокси (host:port), SOCKS5 (socks5://host:port) и direct.",
+                            "Поддерживаются HTTP-прокси (host:port или user:pass@host:port), SOCKS5 (socks5://host:port) и direct.",
                         )
                         .color(MUTED),
                     );

@@ -15,7 +15,7 @@ use tokio::{
 };
 
 use crate::{
-    config::{Config, Route},
+    config::{Config, Route, split_http_proxy},
     relay::{self, Reporter},
 };
 
@@ -185,7 +185,7 @@ pub async fn check(
     for (index, route) in config.routes.iter().enumerate() {
         let mut single = (*config).clone();
         single.routes = vec![route.clone()];
-        let label = route.label();
+        let label = route.safe_label();
         let started = tokio::time::Instant::now();
         match probe_via_relay(Arc::new(single), host).await {
             Ok(status) => {
@@ -237,7 +237,14 @@ async fn probe_via_relay(
 
 pub fn check_proxy_loop(address: SocketAddr, config: &Config) -> io::Result<()> {
     for route in &config.routes {
-        if let Route::HttpProxy { address: proxy } | Route::Socks5 { address: proxy } = route {
+        let endpoint = match route {
+            Route::Direct => continue,
+            Route::HttpProxy { address: proxy } => {
+                split_http_proxy(proxy).map(|(endpoint, _)| endpoint)
+            }
+            Route::Socks5 { address: proxy } => Some(proxy.as_str()),
+        };
+        if let Some(proxy) = endpoint {
             let (host, port) = proxy.rsplit_once(':').expect("validated proxy address");
             if port.parse::<u16>().ok() == Some(address.port())
                 && (host.eq_ignore_ascii_case("localhost")

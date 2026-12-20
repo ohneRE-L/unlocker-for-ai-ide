@@ -12,7 +12,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-use crate::config::{Config, Route, connect_target, hostname};
+use crate::config::{Config, Route, connect_target, hostname, split_http_proxy};
 
 const HEADER_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_HEADER: usize = 16 * 1024;
@@ -172,7 +172,7 @@ async fn pick_route(
         let started = Instant::now();
         let result = timeout(config.route_timeout(), connect(host, route)).await;
         let elapsed = started.elapsed().as_millis();
-        let label = route.label();
+        let label = route.safe_label();
         match result {
             Ok(Ok(stream)) => {
                 health.mark_ok(index);
@@ -205,8 +205,15 @@ async fn connect(host: &str, route: &Route) -> io::Result<BufReader<TcpStream>> 
     match route {
         Route::Direct => Ok(BufReader::new(TcpStream::connect((host, 443)).await?)),
         Route::HttpProxy { address } => {
-            let mut upstream = BufReader::new(TcpStream::connect(address).await?);
-            let request = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
+            let (endpoint, auth) = split_http_proxy(address)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "некорректный адрес HTTP-прокси"))?;
+            let mut upstream = BufReader::new(TcpStream::connect(endpoint).await?);
+            let mut request = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n");
+            if let Some((user, pass)) = auth {
+                let encoded = base64_encode(format!("{user}:{pass}").as_bytes());
+                request.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
+            }
+            request.push_str("\r\n");
             upstream.write_all(request.as_bytes()).await?;
             let header = read_headers(&mut upstream).await?;
             let mut fields = [httparse::EMPTY_HEADER; 64];
@@ -272,6 +279,29 @@ async fn connect(host: &str, route: &Route) -> io::Result<BufReader<TcpStream>> 
     }
 }
 
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(TABLE[b0 >> 2] as char);
+        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[b2 & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 async fn reply(
     client: &mut BufReader<TcpStream>,
     status: &str,
@@ -312,6 +342,50 @@ async fn read_headers(stream: &mut BufReader<impl AsyncRead + Unpin>) -> io::Res
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn base64_matches_rfc_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"alice:secret"), "YWxpY2U6c2VjcmV0");
+    }
+
+    #[tokio::test]
+    async fn http_proxy_sends_basic_auth_header() {
+        let proxy = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let proxy_task = tokio::spawn(async move {
+            let (mut socket, _) = proxy.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = socket.read(&mut buf).await.unwrap();
+            let req = std::str::from_utf8(&buf[..n]).unwrap();
+            assert!(req.contains("Proxy-Authorization: Basic YWxpY2U6c2VjcmV0\r\n"));
+            socket
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await
+                .unwrap();
+            let mut ping = [0u8; 4];
+            socket.read_exact(&mut ping).await.unwrap();
+            assert_eq!(&ping, b"ping");
+            socket.write_all(b"pong").await.unwrap();
+        });
+
+        let mut stream = connect(
+            "antigravity.google",
+            &Route::HttpProxy {
+                address: format!("alice:secret@{proxy_addr}"),
+            },
+        )
+        .await
+        .unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut pong = [0u8; 4];
+        stream.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"pong");
+        proxy_task.await.unwrap();
+    }
 
     #[test]
     fn route_health_skips_cooled_down_route_and_falls_back_when_all_down() {
