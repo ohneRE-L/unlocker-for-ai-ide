@@ -29,6 +29,27 @@ pub struct RelayStats {
     pub active: AtomicUsize,
     pub total: AtomicU64,
     pub bytes: AtomicU64,
+    last_failover: Mutex<Option<Failover>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failover {
+    pub route_number: usize,
+    pub host: String,
+}
+
+impl RelayStats {
+    pub fn last_failover(&self) -> Option<Failover> {
+        self.last_failover
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn record_failover(&self, host: String, route_number: usize) {
+        *self.last_failover.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Failover { route_number, host });
+    }
 }
 
 struct ActiveGuard(Arc<RelayStats>);
@@ -157,23 +178,53 @@ async fn handle(
     let mut fields = [httparse::EMPTY_HEADER; 64];
     let mut request = httparse::Request::new(&mut fields);
     if !matches!(request.parse(&header), Ok(httparse::Status::Complete(_))) {
-        return reply(&mut client, "400 Bad Request", "text/plain; charset=utf-8", "").await;
+        return reply(
+            &mut client,
+            "400 Bad Request",
+            "text/plain; charset=utf-8",
+            "",
+        )
+        .await;
     }
     match (request.method, request.path) {
         (Some("GET"), Some("/proxy.pac")) => {
-            reply(&mut client, "200 OK", "application/x-ns-proxy-autoconfig", pac).await
+            reply(
+                &mut client,
+                "200 OK",
+                "application/x-ns-proxy-autoconfig",
+                pac,
+            )
+            .await
         }
         (Some("CONNECT"), Some(target)) => {
+            let mut failover = None;
             let upstream = if let Some(host) = connect_target(target, &config.hosts) {
-                pick_route(&host, config, health, report).await
+                pick_route(&host, config, health, report)
+                    .await
+                    .map(|(stream, index)| {
+                        if index > 0 {
+                            failover = Some((host, index + 1));
+                        }
+                        stream
+                    })
             } else {
                 let Some((host, port)) = target.rsplit_once(':') else {
-                    return reply(&mut client, "403 Forbidden", "text/plain; charset=utf-8", "")
-                        .await;
+                    return reply(
+                        &mut client,
+                        "403 Forbidden",
+                        "text/plain; charset=utf-8",
+                        "",
+                    )
+                    .await;
                 };
                 let Some(host) = hostname(host).filter(|_| port == "443") else {
-                    return reply(&mut client, "403 Forbidden", "text/plain; charset=utf-8", "")
-                        .await;
+                    return reply(
+                        &mut client,
+                        "403 Forbidden",
+                        "text/plain; charset=utf-8",
+                        "",
+                    )
+                    .await;
                 };
                 let _ = system_mode;
                 timeout(config.route_timeout(), connect(&host, &Route::Direct))
@@ -182,11 +233,20 @@ async fn handle(
                     .and_then(Result::ok)
             };
             let Some(mut upstream) = upstream else {
-                return reply(&mut client, "502 Bad Gateway", "text/plain; charset=utf-8", "").await;
+                return reply(
+                    &mut client,
+                    "502 Bad Gateway",
+                    "text/plain; charset=utf-8",
+                    "",
+                )
+                .await;
             };
             client
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await?;
+            if let Some((host, route_number)) = failover {
+                stats.record_failover(host, route_number);
+            }
             stats.active.fetch_add(1, Ordering::Relaxed);
             stats.total.fetch_add(1, Ordering::Relaxed);
             let _guard = ActiveGuard(Arc::clone(stats));
@@ -194,7 +254,15 @@ async fn handle(
             stats.bytes.fetch_add(tx + rx, Ordering::Relaxed);
             Ok(())
         }
-        _ => reply(&mut client, "405 Method Not Allowed", "text/plain; charset=utf-8", "").await,
+        _ => {
+            reply(
+                &mut client,
+                "405 Method Not Allowed",
+                "text/plain; charset=utf-8",
+                "",
+            )
+            .await
+        }
     }
 }
 
@@ -203,7 +271,7 @@ async fn pick_route(
     config: &Config,
     health: &RouteHealth,
     report: &Reporter,
-) -> Option<BufReader<TcpStream>> {
+) -> Option<(BufReader<TcpStream>, usize)> {
     let candidates = health.candidate_indices(Instant::now());
     for index in candidates {
         let route = &config.routes[index];
@@ -218,7 +286,7 @@ async fn pick_route(
                     "{host}:443  маршрут {} ({label})  открыт, {elapsed} мс",
                     index + 1
                 ));
-                return Some(stream);
+                return Some((stream, index));
             }
             Ok(Err(error)) => {
                 health.mark_failed(index, Instant::now());
@@ -664,7 +732,15 @@ mod tests {
         });
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, config, false, Arc::new(|_| {})));
+        let stats = Arc::new(RelayStats::default());
+        let server = tokio::spawn(serve_with_stats(
+            listener,
+            config,
+            false,
+            Arc::clone(&stats),
+            Arc::new(|_| {}),
+        ));
+        assert_eq!(stats.last_failover(), None);
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         client
@@ -683,6 +759,13 @@ mod tests {
 
         primary_task.await.unwrap();
         backup_task.await.unwrap();
+        assert_eq!(
+            stats.last_failover(),
+            Some(Failover {
+                route_number: 2,
+                host: "antigravity.google".to_owned(),
+            })
+        );
         server.abort();
     }
 }

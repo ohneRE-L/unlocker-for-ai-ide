@@ -8,7 +8,7 @@ mod desktop {
         path::PathBuf,
         sync::{Arc, atomic::Ordering, mpsc},
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use antigravity_route::{
@@ -22,6 +22,9 @@ mod desktop {
         RichText, ScrollArea, Stroke, TextEdit, Ui, ViewportCommand,
     };
     use tokio::sync::oneshot;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
 
     const BACKGROUND: Color32 = Color32::from_rgb(15, 20, 29);
     const PANEL: Color32 = Color32::from_rgb(22, 29, 42);
@@ -36,6 +39,9 @@ mod desktop {
     const GREEN: Color32 = Color32::from_rgb(62, 213, 152);
     const AMBER: Color32 = Color32::from_rgb(245, 183, 73);
     const RED: Color32 = Color32::from_rgb(248, 113, 113);
+    const STATUS_FADE: Duration = Duration::from_millis(220);
+    const COPY_FADE: Duration = Duration::from_millis(150);
+    const COPY_NOTICE: Duration = Duration::from_millis(1400);
 
     #[derive(Clone, Copy)]
     enum Operation {
@@ -46,12 +52,19 @@ mod desktop {
         CheckUpdate,
     }
 
+    impl Operation {
+        fn can_stop(self) -> bool {
+            matches!(self, Self::Launch | Self::Check | Self::Demo)
+        }
+    }
+
     enum Update {
         Line(String),
         Finished(Result<(), String>),
     }
 
     struct Worker {
+        operation: Operation,
         stop: Option<oneshot::Sender<()>>,
         thread: thread::JoinHandle<()>,
     }
@@ -80,6 +93,10 @@ mod desktop {
         status_color: Color32,
         journal: VecDeque<String>,
         stats: Arc<RelayStats>,
+        motion: bool,
+        failover_number: Option<usize>,
+        failover_at: Option<Instant>,
+        copied_at: Option<Instant>,
         worker: Option<Worker>,
         sender: mpsc::Sender<Update>,
         receiver: mpsc::Receiver<Update>,
@@ -87,7 +104,7 @@ mod desktop {
     }
 
     impl Desktop {
-        fn new() -> Self {
+        fn new(motion: bool) -> Self {
             let config = load_config();
             let (sender, receiver) = mpsc::channel();
             let mut app = Self {
@@ -108,6 +125,10 @@ mod desktop {
                 status_color: GREEN,
                 journal: VecDeque::new(),
                 stats: Arc::new(RelayStats::default()),
+                motion,
+                failover_number: None,
+                failover_at: None,
+                copied_at: None,
                 worker: None,
                 sender,
                 receiver,
@@ -183,9 +204,15 @@ mod desktop {
                     return;
                 }
             };
-            if matches!(operation, Operation::Launch | Operation::Check | Operation::Demo) {
+            if matches!(
+                operation,
+                Operation::Launch | Operation::Check | Operation::Demo
+            ) {
                 self.journal.clear();
                 self.stats = Arc::new(RelayStats::default());
+                self.failover_number = None;
+                self.failover_at = None;
+                self.copied_at = None;
             }
             self.status = match operation {
                 Operation::Launch => "Запускаю клиент",
@@ -224,13 +251,16 @@ mod desktop {
                 ctx.request_repaint();
             });
             self.worker = Some(Worker {
-                stop: Some(stop),
+                operation,
+                stop: operation.can_stop().then_some(stop),
                 thread,
             });
         }
 
         fn stop(&mut self) {
-            if let Some(worker) = &mut self.worker {
+            if let Some(worker) = &mut self.worker
+                && worker.stop.is_some()
+            {
                 worker.request_stop();
                 self.status = "Останавливаю";
                 self.status_color = AMBER;
@@ -347,7 +377,7 @@ mod desktop {
             });
         }
 
-        fn routes_card(&mut self, ui: &mut Ui, busy: bool, can_start: bool) {
+        fn routes_card(&mut self, ui: &mut Ui, busy: bool) {
             card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -575,8 +605,6 @@ mod desktop {
                             .labelled_by(label.id);
                         });
                 });
-
-                let _ = can_start;
             });
         }
 
@@ -588,9 +616,31 @@ mod desktop {
                         .strong(),
                 )
                 .fill(BLUE)
+                .min_size(egui::vec2(0.0, 40.0))
                 .corner_radius(7);
                 if ui.add_enabled(can_start, start_button).clicked() {
                     self.start(ctx, Operation::Launch);
+                }
+
+                let stoppable = self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.stop.is_some());
+                let stop_button = if stoppable {
+                    Button::new(RichText::new("Остановить").color(RED).strong())
+                        .fill(RED.linear_multiply(0.14))
+                        .stroke(Stroke::new(1.0_f32, RED.linear_multiply(0.5)))
+                } else {
+                    Button::new("Остановить")
+                };
+                if ui
+                    .add_enabled(
+                        stoppable,
+                        stop_button.min_size(egui::vec2(0.0, 40.0)).corner_radius(7),
+                    )
+                    .clicked()
+                {
+                    self.stop();
                 }
 
                 let check_button = Button::new(RichText::new("Проверить маршруты").strong())
@@ -626,31 +676,56 @@ mod desktop {
                     self.start(ctx, Operation::Demo);
                 }
 
-                let stoppable = self
-                    .worker
-                    .as_ref()
-                    .is_some_and(|worker| worker.stop.is_some());
-                let stop_button = if stoppable {
-                    Button::new(RichText::new("Остановить").color(RED).strong())
-                        .fill(RED.linear_multiply(0.14))
-                        .stroke(Stroke::new(1.0_f32, RED.linear_multiply(0.5)))
-                        .corner_radius(7)
-                } else {
-                    Button::new("Остановить").corner_radius(7)
+            });
+        }
+
+        fn failover_status(&mut self, ctx: &Context, ui: &mut Ui) {
+            ui.horizontal_wrapped(|ui| {
+                ui.set_min_height(32.0);
+                let Some(failover) = self.stats.last_failover() else {
+                    let message = if self
+                        .worker
+                        .as_ref()
+                        .is_some_and(|worker| matches!(worker.operation, Operation::Demo))
+                    {
+                        "Тест отказа · ожидаю открытия резервного туннеля"
+                    } else if self
+                        .routes
+                        .iter()
+                        .skip(1)
+                        .all(|route| route.trim().is_empty())
+                    {
+                        "Резервный маршрут не настроен"
+                    } else {
+                        "Переключений на резерв пока не было"
+                    };
+                    ui.label(RichText::new(message).color(MUTED));
+                    return;
                 };
-                if ui.add_enabled(stoppable, stop_button).clicked() {
-                    self.stop();
+                if self.failover_number != Some(failover.route_number) {
+                    self.failover_number = Some(failover.route_number);
+                    self.failover_at = Some(Instant::now());
                 }
+                let opacity = feedback_opacity(ctx, self.motion, self.failover_at, STATUS_FADE);
+                ui.scope(|ui| {
+                    ui.multiply_opacity(opacity);
+                    status_pill(
+                        ui,
+                        &format!("Сработал резерв №{}", failover.route_number),
+                        AMBER,
+                    );
+                });
+                ui.label(
+                    RichText::new(format!("Последний резервный туннель · {}", failover.host))
+                        .color(MUTED),
+                );
             });
         }
 
         fn journal_card(&mut self, ctx: &Context, ui: &mut Ui, busy: bool) {
             card().show(ui, |ui| {
-                ui.set_min_size(egui::vec2(
-                    ui.available_width(),
-                    ui.available_height().max(150.0),
-                ));
-                ui.horizontal(|ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("Журнал маршрутов")
                             .size(17.0)
@@ -670,29 +745,21 @@ mod desktop {
                             BLUE,
                         );
                     }
-                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(!self.journal.is_empty(), Button::new("Очистить"))
-                            .clicked()
-                        {
-                            self.journal.clear();
-                        }
-                        if ui
-                            .add_enabled(!self.journal.is_empty(), Button::new("Копировать"))
-                            .clicked()
-                        {
-                            ctx.copy_text(
-                                self.journal.iter().cloned().collect::<Vec<_>>().join("\n"),
-                            );
-                        }
-                        if ui
-                            .add_enabled(!busy, Button::new("Восстановить прокси"))
-                            .on_hover_text("Вернуть системные настройки HTTPS-прокси Windows")
-                            .clicked()
-                        {
-                            self.restore();
-                        }
-                    });
+                    if ui
+                        .add_enabled(!busy, Button::new("Восстановить прокси"))
+                        .on_hover_text("Вернуть системные настройки HTTPS-прокси Windows")
+                        .clicked()
+                    {
+                        self.restore();
+                    }
+                    self.copy_button(ctx, ui);
+                    if ui
+                        .add_enabled(!self.journal.is_empty(), Button::new("Очистить"))
+                        .clicked()
+                    {
+                        self.journal.clear();
+                        self.copied_at = None;
+                    }
                 });
                 ui.add_space(6.0);
 
@@ -702,12 +769,11 @@ mod desktop {
                     .corner_radius(7)
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
-                        ui.set_min_size(egui::vec2(
-                            ui.available_width(),
-                            ui.available_height().max(110.0),
-                        ));
+                        ui.set_width(ui.available_width());
                         ScrollArea::vertical()
                             .stick_to_bottom(true)
+                            .min_scrolled_height(132.0)
+                            .max_height(150.0)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 if self.journal.is_empty() {
@@ -732,17 +798,26 @@ mod desktop {
             });
         }
 
-        fn dashboard(&mut self, ctx: &Context, ui: &mut Ui) {
-            let busy = self.worker.is_some();
-            let can_start = !busy && self.config.is_some();
-
-            self.header(ui);
-            ui.add_space(16.0);
-            self.routes_card(ui, busy, can_start);
-            ui.add_space(12.0);
-            self.actions_bar(ctx, ui, can_start);
-            ui.add_space(12.0);
-            self.journal_card(ctx, ui, busy);
+        fn copy_button(&mut self, ctx: &Context, ui: &mut Ui) {
+            let mut label = RichText::new("Копировать");
+            if let Some(at) = self.copied_at
+                && let Some(remaining) = COPY_NOTICE.checked_sub(at.elapsed())
+            {
+                ctx.request_repaint_after(remaining);
+                let opacity = feedback_opacity(ctx, self.motion, Some(at), COPY_FADE);
+                label = RichText::new("Скопировано").color(GREEN.gamma_multiply(opacity));
+            }
+            if ui
+                .add_enabled(
+                    !self.journal.is_empty(),
+                    Button::new(label).min_size(egui::vec2(106.0, 0.0)),
+                )
+                .clicked()
+            {
+                ctx.copy_text(self.journal.iter().cloned().collect::<Vec<_>>().join("\n"));
+                self.copied_at = Some(Instant::now());
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -760,9 +835,32 @@ mod desktop {
             if self.closing && self.worker.is_none() {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
+            egui::TopBottomPanel::top("session_controls")
+                .frame(
+                    Frame::new()
+                        .fill(BACKGROUND)
+                        .inner_margin(Margin::symmetric(22, 14)),
+                )
+                .show(ctx, |ui| {
+                    self.header(ui);
+                    ui.add_space(8.0);
+                    self.actions_bar(ctx, ui, self.worker.is_none() && self.config.is_some());
+                    self.failover_status(ctx, ui);
+                });
             egui::CentralPanel::default()
-                .frame(Frame::new().fill(BACKGROUND).inner_margin(Margin::same(22)))
-                .show(ctx, |ui| self.dashboard(ctx, ui));
+                .frame(
+                    Frame::new()
+                        .fill(BACKGROUND)
+                        .inner_margin(Margin::symmetric(22, 10)),
+                )
+                .show(ctx, |ui| {
+                    ScrollArea::vertical().id_salt("dashboard").show(ui, |ui| {
+                        let busy = self.worker.is_some();
+                        self.routes_card(ui, busy);
+                        ui.add_space(12.0);
+                        self.journal_card(ctx, ui, busy);
+                    });
+                });
         }
     }
 
@@ -861,6 +959,38 @@ mod desktop {
                     ui.label(RichText::new(text).size(12.5).strong().color(color));
                 });
             });
+    }
+
+    fn feedback_opacity(
+        ctx: &Context,
+        motion: bool,
+        started: Option<Instant>,
+        duration: Duration,
+    ) -> f32 {
+        if let Some(started) = started
+            && motion
+        {
+            let progress = started.elapsed().as_secs_f32() / duration.as_secs_f32();
+            if progress < 1.0 {
+                ctx.request_repaint();
+                return 1.0 - 0.24 * (1.0 - progress).powi(3);
+            }
+        }
+        1.0
+    }
+
+    fn windows_animations_enabled() -> bool {
+        let mut enabled = 0i32;
+        // This read-only option writes a BOOL to the supplied pointer.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&mut enabled as *mut i32).cast(),
+                0,
+            )
+        };
+        ok != 0 && enabled != 0
     }
 
     fn card() -> Frame {
@@ -999,7 +1129,11 @@ mod desktop {
             options,
             Box::new(|creation| {
                 let ctx = &creation.egui_ctx;
+                let motion = windows_animations_enabled();
                 let mut style = (*ctx.style()).clone();
+                if !motion {
+                    style.animation_time = 0.0;
+                }
                 let mut visuals = egui::Visuals::dark();
                 visuals.override_text_color = Some(TEXT);
                 visuals.panel_fill = BACKGROUND;
@@ -1022,7 +1156,7 @@ mod desktop {
                 ctx.set_style(style);
 
                 install_fonts(ctx);
-                Ok(Box::new(Desktop::new()))
+                Ok(Box::new(Desktop::new(motion)))
             }),
         )
     }
