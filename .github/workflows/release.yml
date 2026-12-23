@@ -19,10 +19,10 @@ jobs:
         include:
           - os: windows-latest
             target: windows-x64
-            archive: zip
+            suffix: .exe
           - os: ubuntu-latest
             target: linux-x64
-            archive: tar.gz
+            suffix: ''
 
     steps:
       - name: Checkout
@@ -49,42 +49,44 @@ jobs:
       - name: Run library tests
         run: cargo test --locked --release --lib
 
-      - name: Build Windows binaries
+      - name: Build Windows executable
         if: runner.os == 'Windows'
-        run: cargo build --locked --release
+        run: cargo build --locked --release --bin antigravity-route-ui
 
       - name: Build Linux CLI binary
         if: runner.os == 'Linux'
         run: cargo build --locked --release --bin antigravity-route
 
-      - name: Package Windows archive
+      - name: Stage Windows executable
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
         run: |
-          $stage = "dist"
-          $zip = "unlocker-for-ai-ide-$env:TAG-$env:TARGET.zip"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target\release\antigravity-route.exe","target\release\antigravity-route-ui.exe","routes.json","README.md","Архитектура.md" $stage
-          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\release\antigravity-route-ui.exe" "dist\unlocker-for-ai-ide-$env:TAG-$env:TARGET.exe"
 
-      - name: Package Linux archive
+      - name: Stage and verify Linux executable
         if: runner.os == 'Linux'
         env:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
         run: |
           mkdir -p dist
-          cp target/release/antigravity-route routes.json README.md Архитектура.md dist/
-          tar -czf "unlocker-for-ai-ide-${TAG}-${TARGET}.tar.gz" -C dist .
+          artifact="dist/unlocker-for-ai-ide-${TAG}-${TARGET}"
+          cp target/release/antigravity-route "$artifact"
+          export XDG_CONFIG_HOME="$(mktemp -d)"
+          test "$("$artifact" routes)" = "direct"
+          expected=$'direct\nsocks5://127.0.0.1:1080'
+          "$artifact" routes direct socks5://127.0.0.1:1080
+          test "$("$artifact" routes)" = "$expected"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: unlocker-for-ai-ide-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive }}
+          path: dist/unlocker-for-ai-ide-${{ github.ref_name }}-${{ matrix.target }}${{ matrix.suffix }}
           if-no-files-found: error
 
   release:
@@ -105,9 +107,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          ls -lh artifacts
+          files=(artifacts/*)
+          test "${#files[@]}" -eq 2
+          test -f "artifacts/unlocker-for-ai-ide-${TAG}-windows-x64.exe"
+          test -f "artifacts/unlocker-for-ai-ide-${TAG}-linux-x64"
+          ls -lh "${files[@]}"
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" artifacts/* --clobber --repo "${{ github.repository }}"
+            gh release upload "$TAG" "${files[@]}" --clobber --repo "${{ github.repository }}"
           else
-            gh release create "$TAG" artifacts/* --generate-notes --title "$TAG" --repo "${{ github.repository }}"
+            gh release create "$TAG" "${files[@]}" --generate-notes --title "$TAG" --repo "${{ github.repository }}"
           fi

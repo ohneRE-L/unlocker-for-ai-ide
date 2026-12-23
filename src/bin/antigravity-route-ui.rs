@@ -13,6 +13,7 @@ mod desktop {
 
     use antigravity_route::{
         config::{Config, split_http_proxy, split_proxy_auth},
+        profile::Profile,
         relay::{RelayStats, Reporter},
         session::{self, BACKGROUND_PROXY_PORT, ClientProfile, LaunchOptions},
         system_proxy::{self, Autostart},
@@ -97,7 +98,7 @@ mod desktop {
 
     struct Desktop {
         config: Option<Config>,
-        config_path: Option<PathBuf>,
+        profile: Option<Profile>,
         routes: Vec<String>,
         client: ClientProfile,
         hide_passwords: bool,
@@ -125,13 +126,11 @@ mod desktop {
 
     impl Desktop {
         fn new(motion: bool) -> Self {
-            let config = load_config();
+            let profile = Profile::open(None);
             let (sender, receiver) = mpsc::channel();
             let mut app = Self {
                 config: None,
-                config_path: std::env::current_exe()
-                    .ok()
-                    .map(|path| path.with_file_name("routes.json")),
+                profile: None,
                 routes: vec!["direct".to_owned()],
                 client: ClientProfile::App,
                 hide_passwords: false,
@@ -156,8 +155,9 @@ mod desktop {
                 background_ready: false,
                 minimize_on_ready: false,
             };
-            match config {
-                Ok(config) => {
+            match profile {
+                Ok((profile, config)) => {
+                    app.profile = Some(profile);
                     app.routes = config.routes.iter().map(|route| route.label()).collect();
                     if app.routes.is_empty() {
                         app.routes.push("direct".to_owned());
@@ -174,7 +174,7 @@ mod desktop {
                     app.client = ClientProfile::parse_cli(&config.client).unwrap_or_default();
                     app.config = Some(config);
                 }
-                Err(error) => app.show_error(format!("Не удалось прочитать routes.json. {error}")),
+                Err(error) => app.show_error(format!("Не удалось открыть настройки. {error}")),
             }
             app
         }
@@ -294,8 +294,8 @@ mod desktop {
         }
 
         fn save_routes(&mut self) {
-            let Some(path) = self.config_path.clone() else {
-                self.show_error("Не удалось определить путь к routes.json.".into());
+            let Some(profile) = &self.profile else {
+                self.show_error("Не удалось открыть профиль пользователя.".into());
                 return;
             };
             let updated = match self.build_config() {
@@ -305,14 +305,14 @@ mod desktop {
                     return;
                 }
             };
-            match updated.save(&path) {
+            match profile.save(&updated) {
                 Ok(()) => {
                     self.config = Some(updated);
                     self.status = "Сохранено";
                     self.status_color = GREEN;
-                    self.log(format!("Сохранено в {}", path.display()));
+                    self.log("Маршруты сохранены в профиле пользователя.".into());
                 }
-                Err(error) => self.show_error(format!("Не удалось сохранить routes.json. {error}")),
+                Err(error) => self.show_error(format!("Не удалось сохранить настройки. {error}")),
             }
         }
 
@@ -432,7 +432,7 @@ mod desktop {
                     ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(!busy, Button::new("Сохранить"))
-                            .on_hover_text("Записать настройки в routes.json")
+                            .on_hover_text("Записать настройки в профиль пользователя")
                             .clicked()
                         {
                             self.save_routes();
@@ -556,13 +556,13 @@ mod desktop {
                                 }
                             });
                         if self.client != prev_client
-                            && let (Some(config), Some(path)) =
-                                (self.config.as_mut(), self.config_path.as_ref())
+                            && let (Some(config), Some(profile)) =
+                                (self.config.as_mut(), self.profile.as_ref())
                         {
                             config.client = self.client.cli_name().to_owned();
-                            if let Err(error) = config.save(path) {
+                            if let Err(error) = profile.save(config) {
                                 self.show_error(format!(
-                                    "Не удалось сохранить routes.json. {error}"
+                                    "Не удалось сохранить настройки. {error}"
                                 ));
                             }
                         }
@@ -574,13 +574,13 @@ mod desktop {
                             )
                             .changed()
                         {
-                            if let (Some(config), Some(path)) =
-                                (self.config.as_mut(), self.config_path.as_ref())
+                            if let (Some(config), Some(profile)) =
+                                (self.config.as_mut(), self.profile.as_ref())
                             {
                                 config.system_proxy = self.windows_proxy;
-                                if let Err(error) = config.save(path) {
+                                if let Err(error) = profile.save(config) {
                                     self.show_error(format!(
-                                        "Не удалось сохранить routes.json. {error}"
+                                        "Не удалось сохранить настройки. {error}"
                                     ));
                                 }
                             }
@@ -1078,16 +1078,6 @@ mod desktop {
                 .desired_width(ui.available_width()),
         )
         .labelled_by(label.id);
-    }
-
-    fn load_config() -> io::Result<Config> {
-        let path = std::env::current_exe()?.with_file_name("routes.json");
-        match Config::load(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Config::parse(include_str!("../../routes.json"))
-            }
-            result => result,
-        }
     }
 
     fn format_bytes(bytes: u64) -> String {

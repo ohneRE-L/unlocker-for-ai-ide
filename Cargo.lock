@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "antigravity-route"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "clap",
  "eframe",
@@ -216,6 +216,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "windows-registry",
  "windows-result 0.4.1",

@@ -1,7 +1,7 @@
-use std::{io, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use antigravity_route::{
-    config::Config,
+    profile::Profile,
     relay::{self, Reporter},
     session::{self, ClientProfile, LaunchOptions},
 };
@@ -40,6 +40,11 @@ enum Action {
     },
     /// Проверить DNS и HTTPS через все настроенные маршруты.
     Check,
+    /// Показать маршруты или сохранить новый список в профиле пользователя.
+    Routes {
+        #[arg(value_name = "ROUTE")]
+        routes: Vec<String>,
+    },
     /// Очистить кэш системного DNS Windows.
     FlushDns,
     /// Проверить наличие новой версии на GitHub.
@@ -92,24 +97,30 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let path = match cli.config {
-        Some(path) => path,
-        None => std::env::current_exe()?.with_file_name("routes.json"),
-    };
-    let config = Arc::new(
-        Config::load(&path)
-            .map_err(|error| io::Error::other(format!("{} — {error}", path.display())))?,
-    );
+    let (profile, config) = Profile::open(cli.config)?;
     let report: Reporter = Arc::new(|message| println!("{message}"));
     match action {
-        Action::Check => session::check(config, report).await,
+        Action::Check => session::check(Arc::new(config), report).await,
+        Action::Routes { routes } => {
+            let config = if routes.is_empty() {
+                config
+            } else {
+                let updated = config.with_routes(&routes)?;
+                profile.save(&updated)?;
+                updated
+            };
+            for route in &config.routes {
+                println!("{}", route.safe_label());
+            }
+            Ok(())
+        }
         Action::Serve { port } => {
             let listener = session::bind_proxy(port, &config).await?;
             let address = listener.local_addr()?;
             println!("HTTP CONNECT: http://{address}");
             println!("PAC: http://{address}/proxy.pac");
             tokio::select! {
-                result = relay::serve(listener, config, false, report) => result?,
+                result = relay::serve(listener, Arc::new(config), false, report) => result?,
                 result = tokio::signal::ctrl_c() => result?,
             }
             Ok(())
@@ -123,7 +134,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let client = ClientProfile::parse_cli(&client)?;
             session::launch(
-                config,
+                Arc::new(config),
                 LaunchOptions {
                     app,
                     client,

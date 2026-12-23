@@ -71,6 +71,32 @@ pub struct Config {
     pub routes: Vec<Route>,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            hosts: [
+                "antigravity.google",
+                "accounts.google.com",
+                "*.googleapis.com",
+                "*.googleusercontent.com",
+                "*.openai.com",
+                "chatgpt.com",
+                "*.anthropic.com",
+                "claude.ai",
+                "antigravity-hub-auto-updater-974169037036.us-central1.run.app",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            check_host: "antigravity.google".to_owned(),
+            timeout_seconds: 5,
+            system_proxy: default_true(),
+            client: default_client(),
+            routes: vec![Route::Direct],
+        }
+    }
+}
+
 impl Config {
     pub fn load(path: &Path) -> io::Result<Self> {
         let contents = fs::read_to_string(path)?;
@@ -80,12 +106,6 @@ impl Config {
     pub fn parse(contents: &str) -> io::Result<Self> {
         let config: Self = serde_json::from_str(contents.trim_start_matches('\u{feff}'))?;
         config.validate()
-    }
-
-    pub fn save(&self, path: &Path) -> io::Result<()> {
-        let mut json = serde_json::to_string_pretty(self)?;
-        json.push('\n');
-        fs::write(path, json)
     }
 
     pub fn with_routes(mut self, values: &[String]) -> io::Result<Self> {
@@ -265,8 +285,7 @@ mod tests {
 
     #[test]
     fn shipped_profile_allows_google_userinfo_host() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("routes.json");
-        let config = Config::load(&path).unwrap();
+        let config = Config::default().validate().unwrap();
         assert_eq!(
             connect_target("www.googleapis.com:443", &config.hosts).as_deref(),
             Some("www.googleapis.com")
@@ -280,8 +299,7 @@ mod tests {
 
     #[test]
     fn route_fields_preserve_extra_routes_and_roundtrip() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("routes.json");
-        let mut config = Config::load(&path).unwrap();
+        let mut config = Config::default();
         config.routes = vec![
             Route::HttpProxy {
                 address: "127.0.0.1:8001".into(),
@@ -304,8 +322,7 @@ mod tests {
 
     #[test]
     fn route_fields_reject_invalid_proxy() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("routes.json");
-        let config = Config::load(&path).unwrap();
+        let config = Config::default();
         assert!(config.clone().with_route_fields("not-a-proxy", "").is_err());
         assert!(config.clone().with_route_fields("socks5://bad", "").is_err());
         assert!(config.with_route_fields("", "direct").is_err());
@@ -313,8 +330,7 @@ mod tests {
 
     #[test]
     fn route_fields_parse_socks5_and_direct() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("routes.json");
-        let config = Config::load(&path).unwrap();
+        let config = Config::default();
         let updated = config
             .with_route_fields("socks5://127.0.0.1:1080", "direct")
             .unwrap();
@@ -330,8 +346,7 @@ mod tests {
 
     #[test]
     fn http_proxy_auth_parses_and_masks_password() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("routes.json");
-        let config = Config::load(&path).unwrap();
+        let config = Config::default();
         let updated = config
             .with_route_fields("http://alice:p@ss:word@proxy.example.com:8080", "direct")
             .unwrap();
@@ -344,7 +359,7 @@ mod tests {
         );
         assert_eq!(updated.routes[0].safe_label(), "***@proxy.example.com:8080");
 
-        let base = Config::load(&path).unwrap();
+        let base = Config::default();
         assert!(base.clone().with_route_fields(":nopass@127.0.0.1:8080", "").is_err());
         assert!(base.clone().with_route_fields("user@127.0.0.1:8080", "").is_err());
         assert!(base.with_route_fields("user:pa\r\nss@127.0.0.1:8080", "").is_err());
@@ -352,8 +367,7 @@ mod tests {
 
     #[test]
     fn socks5_auth_parses_and_masks_password() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("routes.json");
-        let config = Config::load(&path).unwrap();
+        let config = Config::default();
         let updated = config
             .with_route_fields("socks5://bob:s3cr3t@127.0.0.1:1080", "direct")
             .unwrap();
