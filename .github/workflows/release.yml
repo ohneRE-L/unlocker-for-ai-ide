@@ -67,7 +67,7 @@ jobs:
           $stage = "dist"
           $zip = "unlocker-for-ai-ide-$env:TAG-$env:TARGET.zip"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target\release\antigravity-route.exe","target\release\antigravity-route-ui.exe","routes.json","README.md" $stage
+          Copy-Item "target\release\antigravity-route.exe","target\release\antigravity-route-ui.exe","routes.json","README.md","Архитектура.md" $stage
           Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
 
       - name: Package Linux archive
@@ -77,7 +77,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           mkdir -p dist
-          cp target/release/antigravity-route routes.json README.md dist/
+          cp target/release/antigravity-route routes.json README.md Архитектура.md dist/
           tar -czf "unlocker-for-ai-ide-${TAG}-${TARGET}.tar.gz" -C dist .
 
       - name: Upload build artifact

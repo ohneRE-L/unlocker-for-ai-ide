@@ -21,6 +21,7 @@ use crate::{
 
 const GITHUB_RELEASE_API: &str =
     "https://api.github.com/repos/ohneRE-L/unlocker-for-ai-ide/releases/latest";
+pub const BACKGROUND_PROXY_PORT: u16 = 53141;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClientProfile {
@@ -120,25 +121,7 @@ pub async fn launch(
         stats,
     } = options;
     let stats = stats.unwrap_or_default();
-    let app = app.or_else(|| find_client(client)).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "Не найден {}. Укажите путь через --app.",
-                client.label()
-            ),
-        )
-    })?;
-    if !app.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("Файл приложения отсутствует: {}", app.display()),
-        ));
-    }
-    let app = std::path::absolute(app)?;
-    if !client.is_cli() {
-        ensure_closed(&app).await?;
-    }
+    let app = client_executable(client, app).await?;
 
     let demo = if demo {
         Some(DemoRoutes::start(&config, &report).await?)
@@ -149,9 +132,8 @@ pub async fn launch(
         Some(demo) => Arc::clone(&demo.config),
         None => config,
     };
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let listener = bind_proxy(0, &config).await?;
     let address = listener.local_addr()?;
-    check_proxy_loop(address, &config)?;
     #[cfg(windows)]
     let lease = if system_proxy {
         Some(crate::system_proxy::Lease::activate(address)?)
@@ -163,24 +145,7 @@ pub async fn launch(
         return Err(io::Error::other("Системный режим доступен в Windows."));
     }
 
-    let pac = format!("http://{address}/proxy.pac");
-    let mut command = Command::new(app);
-    if !client.is_cli() {
-        command.arg(format!("--proxy-pac-url={pac}"));
-    }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if backend_proxy || system_proxy || client.is_cli() {
-        command
-            .env("HTTPS_PROXY", format!("http://{address}"))
-            .env("HTTP_PROXY", format!("http://{address}"))
-            .env("AGY_LLM_GATEWAY_PROXY_URL", format!("http://{address}"))
-            .env("NO_PROXY", "localhost,127.0.0.1,::1");
-    }
-    let mut child = command.spawn()?;
-    report(format!("{} запущен. PAC: {pac}", client.label()));
+    let mut child = spawn_client(app, client, address, backend_proxy || system_proxy, &report)?;
     if backend_proxy || system_proxy {
         report("Прокси задан для сетевого процесса Antigravity на время сеанса.".into());
     }
@@ -208,6 +173,72 @@ pub async fn launch(
         report("Настройки HTTPS-прокси Windows восстановлены.".into());
     }
     result
+}
+
+pub async fn bind_proxy(port: u16, config: &Config) -> io::Result<TcpListener> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    check_proxy_loop(listener.local_addr()?, config)?;
+    Ok(listener)
+}
+
+pub async fn open_client_through_proxy(
+    app: Option<PathBuf>,
+    client: ClientProfile,
+    address: SocketAddr,
+    report: &Reporter,
+) -> io::Result<()> {
+    let app = client_executable(client, app).await?;
+    spawn_client(app, client, address, true, report)?;
+    Ok(())
+}
+
+async fn client_executable(client: ClientProfile, app: Option<PathBuf>) -> io::Result<PathBuf> {
+    let app = app.or_else(|| find_client(client)).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Не найден {}. Укажите путь через --app.", client.label()),
+        )
+    })?;
+    if !app.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Файл приложения отсутствует: {}", app.display()),
+        ));
+    }
+    let app = std::path::absolute(app)?;
+    if !client.is_cli() {
+        ensure_closed(&app).await?;
+    }
+    Ok(app)
+}
+
+fn spawn_client(
+    app: PathBuf,
+    client: ClientProfile,
+    address: SocketAddr,
+    backend_proxy: bool,
+    report: &Reporter,
+) -> io::Result<tokio::process::Child> {
+    let proxy = format!("http://{address}");
+    let pac = format!("{proxy}/proxy.pac");
+    let mut command = Command::new(app);
+    if !client.is_cli() {
+        command.arg(format!("--proxy-pac-url={pac}"));
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if backend_proxy || client.is_cli() {
+        command
+            .env("HTTPS_PROXY", &proxy)
+            .env("HTTP_PROXY", &proxy)
+            .env("AGY_LLM_GATEWAY_PROXY_URL", &proxy)
+            .env("NO_PROXY", "localhost,127.0.0.1,::1");
+    }
+    let child = command.spawn()?;
+    report(format!("{} запущен. PAC: {pac}", client.label()));
+    Ok(child)
 }
 
 struct DemoRoutes {

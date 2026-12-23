@@ -19,6 +19,7 @@ const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const AUTOSTART_NAME: &str = "AntigravityRoute";
 const BYPASS: &str = "<local>;localhost;127.*;[::1]";
+pub const BACKGROUND_AUTOSTART_ARG: &str = "--background-at-login";
 
 #[derive(Deserialize, Serialize)]
 struct Snapshot {
@@ -197,29 +198,48 @@ fn process_is_running(pid: u32) -> bool {
     true
 }
 
-pub fn autostart_enabled() -> bool {
-    CURRENT_USER
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Autostart {
+    Off,
+    Window,
+    Background,
+}
+
+pub fn autostart() -> Autostart {
+    let registered = CURRENT_USER
         .options()
         .read()
         .open(RUN_KEY)
         .ok()
-        .and_then(|key| optional(key.get_string(AUTOSTART_NAME)).ok().flatten())
-        .is_some_and(|val| !val.is_empty())
+        .and_then(|key| optional(key.get_string(AUTOSTART_NAME)).ok().flatten());
+    match registered.as_deref() {
+        Some(command)
+            if command
+                .rsplit_once(' ')
+                .is_some_and(|(_, arg)| arg == BACKGROUND_AUTOSTART_ARG) =>
+        {
+            Autostart::Background
+        }
+        Some(command) if !command.is_empty() => Autostart::Window,
+        _ => Autostart::Off,
+    }
 }
 
-pub fn set_autostart(enabled: bool) -> io::Result<()> {
+pub fn set_autostart(mode: Autostart) -> io::Result<()> {
     let key = CURRENT_USER
         .options()
         .read()
         .write()
         .open(RUN_KEY)
         .map_err(reg_error)?;
-    if enabled {
-        let exe = std::env::current_exe()?;
-        key.set_string(AUTOSTART_NAME, &format!("\"{}\"", exe.display()))
-            .map_err(reg_error)?;
-    } else {
-        remove_if_present(&key, AUTOSTART_NAME)?;
+    if mode == Autostart::Off {
+        return remove_if_present(&key, AUTOSTART_NAME);
     }
-    Ok(())
+    let exe = std::env::current_exe()?;
+    let argument = match mode {
+        Autostart::Background => format!(" {BACKGROUND_AUTOSTART_ARG}"),
+        _ => String::new(),
+    };
+    key.set_string(AUTOSTART_NAME, &format!("\"{}\"{argument}", exe.display()))
+        .map_err(reg_error)
 }

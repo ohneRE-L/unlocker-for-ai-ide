@@ -14,14 +14,14 @@ mod desktop {
     use antigravity_route::{
         config::{Config, split_http_proxy, split_proxy_auth},
         relay::{RelayStats, Reporter},
-        session::{self, ClientProfile, LaunchOptions},
-        system_proxy,
+        session::{self, BACKGROUND_PROXY_PORT, ClientProfile, LaunchOptions},
+        system_proxy::{self, Autostart},
     };
     use eframe::egui::{
         self, Button, Color32, Context, FontDefinitions, FontFamily, Frame, Layout, Margin,
         RichText, ScrollArea, Stroke, TextEdit, Ui, ViewportCommand,
     };
-    use tokio::sync::oneshot;
+    use tokio::sync::{mpsc as async_mpsc, oneshot};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
     };
@@ -46,6 +46,7 @@ mod desktop {
     #[derive(Clone, Copy)]
     enum Operation {
         Launch,
+        Background,
         Check,
         Demo,
         FlushDns,
@@ -54,18 +55,35 @@ mod desktop {
 
     impl Operation {
         fn can_stop(self) -> bool {
-            matches!(self, Self::Launch | Self::Check | Self::Demo)
+            matches!(
+                self,
+                Self::Launch | Self::Background | Self::Check | Self::Demo
+            )
         }
     }
 
     enum Update {
         Line(String),
+        BackgroundReady,
         Finished(Result<(), String>),
+    }
+
+    struct WorkerUpdates {
+        sender: mpsc::Sender<Update>,
+        ctx: Context,
+    }
+
+    impl WorkerUpdates {
+        fn send(&self, update: Update) {
+            let _ = self.sender.send(update);
+            self.ctx.request_repaint();
+        }
     }
 
     struct Worker {
         operation: Operation,
         stop: Option<oneshot::Sender<()>>,
+        launch_client: Option<async_mpsc::Sender<()>>,
         thread: thread::JoinHandle<()>,
     }
 
@@ -88,7 +106,7 @@ mod desktop {
         hosts_text: String,
         check_host: String,
         windows_proxy: bool,
-        autostart: bool,
+        autostart: Autostart,
         status: &'static str,
         status_color: Color32,
         journal: VecDeque<String>,
@@ -101,6 +119,8 @@ mod desktop {
         sender: mpsc::Sender<Update>,
         receiver: mpsc::Receiver<Update>,
         closing: bool,
+        background_ready: bool,
+        minimize_on_ready: bool,
     }
 
     impl Desktop {
@@ -120,7 +140,7 @@ mod desktop {
                 hosts_text: String::new(),
                 check_host: String::new(),
                 windows_proxy: true,
-                autostart: system_proxy::autostart_enabled(),
+                autostart: system_proxy::autostart(),
                 status: "Готов к запуску",
                 status_color: GREEN,
                 journal: VecDeque::new(),
@@ -133,6 +153,8 @@ mod desktop {
                 sender,
                 receiver,
                 closing: false,
+                background_ready: false,
+                minimize_on_ready: false,
             };
             match config {
                 Ok(config) => {
@@ -206,7 +228,7 @@ mod desktop {
             };
             if matches!(
                 operation,
-                Operation::Launch | Operation::Check | Operation::Demo
+                Operation::Launch | Operation::Background | Operation::Check | Operation::Demo
             ) {
                 self.journal.clear();
                 self.stats = Arc::new(RelayStats::default());
@@ -216,6 +238,7 @@ mod desktop {
             }
             self.status = match operation {
                 Operation::Launch => "Запускаю клиент",
+                Operation::Background => "Запускаю фоновый прокси",
                 Operation::Check => "Проверяю маршруты",
                 Operation::Demo => "Тест отказа",
                 Operation::FlushDns => "Сбрасываю DNS",
@@ -223,19 +246,20 @@ mod desktop {
             };
             self.status_color = BLUE;
             let (stop, cancel) = oneshot::channel();
-            let sender = self.sender.clone();
-            let ctx = ctx.clone();
+            let (launch_client, launch_requests) = async_mpsc::channel(1);
+            let updates = Arc::new(WorkerUpdates {
+                sender: self.sender.clone(),
+                ctx: ctx.clone(),
+            });
             let client = self.client;
             let windows_proxy = self.windows_proxy;
             let stats = Arc::clone(&self.stats);
             let app_override =
                 (!self.app_path.trim().is_empty()).then(|| PathBuf::from(self.app_path.trim()));
             let thread = thread::spawn(move || {
-                let log_sender = sender.clone();
-                let log_ctx = ctx.clone();
+                let log_updates = Arc::clone(&updates);
                 let report: Reporter = Arc::new(move |line| {
-                    let _ = log_sender.send(Update::Line(line));
-                    log_ctx.request_repaint();
+                    log_updates.send(Update::Line(line));
                 });
                 let result = run_operation(
                     operation,
@@ -246,13 +270,15 @@ mod desktop {
                     stats,
                     report,
                     cancel,
+                    launch_requests,
+                    &updates,
                 );
-                let _ = sender.send(Update::Finished(result));
-                ctx.request_repaint();
+                updates.send(Update::Finished(result));
             });
             self.worker = Some(Worker {
                 operation,
                 stop: operation.can_stop().then_some(stop),
+                launch_client: matches!(operation, Operation::Background).then_some(launch_client),
                 thread,
             });
         }
@@ -309,7 +335,7 @@ mod desktop {
             }
         }
 
-        fn poll_worker(&mut self) {
+        fn poll_worker(&mut self, ctx: &Context) {
             while let Ok(update) = self.receiver.try_recv() {
                 match update {
                     Update::Line(line) => {
@@ -317,14 +343,30 @@ mod desktop {
                             && self
                                 .worker
                                 .as_ref()
-                                .is_some_and(|worker| worker.stop.is_some())
+                                .is_some_and(|worker| {
+                                    worker.stop.is_some()
+                                        && !matches!(worker.operation, Operation::Background)
+                                })
                         {
                             self.status = "Запущен";
                             self.status_color = GREEN;
                         }
                         self.log(line);
                     }
+                    Update::BackgroundReady => {
+                        if self.worker.as_ref().is_some_and(|worker| worker.stop.is_some()) {
+                            self.background_ready = true;
+                            self.status = "Фоновый прокси работает";
+                            self.status_color = GREEN;
+                            if self.minimize_on_ready {
+                                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                            }
+                        }
+                        self.minimize_on_ready = false;
+                    }
                     Update::Finished(result) => {
+                        self.background_ready = false;
+                        self.minimize_on_ready = false;
                         if let Some(worker) = self.worker.take() {
                             let _ = worker.thread.join();
                         }
@@ -543,23 +585,29 @@ mod desktop {
                                 }
                             }
                         }
-                        if ui
-                            .checkbox(
-                                &mut self.autostart,
-                                RichText::new("Автозапуск").color(TEXT),
-                            )
-                            .changed()
+                        let modes = [
+                            (Autostart::Off, "Выключен"),
+                            (Autostart::Window, "Открывать окно"),
+                            (Autostart::Background, "Запускать прокси"),
+                        ];
+                        let previous = self.autostart;
+                        ui.label(RichText::new("При входе в Windows").color(MUTED));
+                        egui::ComboBox::from_id_salt("autostart")
+                            .selected_text(match previous {
+                                Autostart::Off => "Выключен",
+                                Autostart::Window => "Открывать окно",
+                                Autostart::Background => "Запускать прокси",
+                            })
+                            .show_ui(ui, |ui| {
+                                for (mode, label) in modes {
+                                    ui.selectable_value(&mut self.autostart, mode, label);
+                                }
+                            });
+                        if self.autostart != previous
+                            && let Err(error) = system_proxy::set_autostart(self.autostart)
                         {
-                            if let Err(error) = system_proxy::set_autostart(self.autostart) {
-                                self.autostart = !self.autostart;
-                                self.show_error(format!("Не удалось изменить автозапуск: {error}"));
-                            } else {
-                                self.log(if self.autostart {
-                                    "Автозапуск Windows включён.".into()
-                                } else {
-                                    "Автозапуск Windows выключен.".into()
-                                });
-                            }
+                            self.autostart = previous;
+                            self.show_error(format!("Не удалось изменить автозапуск. {error}"));
                         }
                     });
 
@@ -618,8 +666,22 @@ mod desktop {
                 .fill(BLUE)
                 .min_size(egui::vec2(0.0, 40.0))
                 .corner_radius(7);
-                if ui.add_enabled(can_start, start_button).clicked() {
-                    self.start(ctx, Operation::Launch);
+                let background_launcher = self.worker.as_ref().and_then(|worker| {
+                    if self.background_ready && worker.stop.is_some() {
+                        worker.launch_client.as_ref()
+                    } else {
+                        None
+                    }
+                });
+                if ui
+                    .add_enabled(can_start || background_launcher.is_some(), start_button)
+                    .clicked()
+                {
+                    if let Some(launch_client) = background_launcher {
+                        let _ = launch_client.try_send(());
+                    } else {
+                        self.start(ctx, Operation::Launch);
+                    }
                 }
 
                 let stoppable = self
@@ -675,7 +737,13 @@ mod desktop {
                 {
                     self.start(ctx, Operation::Demo);
                 }
-
+                if ui
+                    .add_enabled(can_start, Button::new("Фоновый прокси").corner_radius(7))
+                    .on_hover_text("Запустить локальный прокси отдельно от клиента. Сверните окно, чтобы оставить прокси включённым.")
+                    .clicked()
+                {
+                    self.start(ctx, Operation::Background);
+                }
             });
         }
 
@@ -823,7 +891,7 @@ mod desktop {
 
     impl eframe::App for Desktop {
         fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-            self.poll_worker();
+            self.poll_worker(ctx);
             if self.worker.is_some() {
                 ctx.request_repaint_after(Duration::from_millis(500));
             }
@@ -1041,6 +1109,8 @@ mod desktop {
         stats: Arc<RelayStats>,
         report: Reporter,
         cancel: oneshot::Receiver<()>,
+        mut launch_requests: async_mpsc::Receiver<()>,
+        updates: &WorkerUpdates,
     ) -> Result<(), String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -1051,6 +1121,40 @@ mod desktop {
                 let _ = cancel.await;
             };
             match operation {
+                Operation::Background => {
+                    let listener = session::bind_proxy(BACKGROUND_PROXY_PORT, &config)
+                        .await
+                        .map_err(|error| format!(
+                            "Не удалось открыть 127.0.0.1:{BACKGROUND_PROXY_PORT}. {error}"
+                        ))?;
+                    let address = listener.local_addr().map_err(|error| error.to_string())?;
+                    report(format!("Фоновый HTTP CONNECT: http://{address}"));
+                    updates.send(Update::BackgroundReady);
+                    let relay = antigravity_route::relay::serve_with_stats(
+                        listener, config, false, stats, Arc::clone(&report),
+                    );
+                    tokio::pin!(relay, stop);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = &mut stop => {
+                                report("Фоновый прокси остановлен.".into());
+                                return Ok(());
+                            }
+                            result = &mut relay => return result.map_err(|error| error.to_string()),
+                            request = launch_requests.recv() => {
+                                if request.is_none() {
+                                    return Ok(());
+                                }
+                                if let Err(error) = session::open_client_through_proxy(
+                                    app.clone(), client, address, &report,
+                                ).await {
+                                    report(format!("Ошибка запуска клиента. {error}"));
+                                }
+                            }
+                        }
+                    }
+                }
                 Operation::Launch | Operation::Demo => {
                     let options = LaunchOptions {
                         app,
@@ -1156,7 +1260,15 @@ mod desktop {
                 ctx.set_style(style);
 
                 install_fonts(ctx);
-                Ok(Box::new(Desktop::new(motion)))
+                let mut desktop = Desktop::new(motion);
+                if std::env::args_os()
+                    .skip(1)
+                    .any(|arg| arg == system_proxy::BACKGROUND_AUTOSTART_ARG)
+                {
+                    desktop.minimize_on_ready = true;
+                    desktop.start(ctx, Operation::Background);
+                }
+                Ok(Box::new(desktop))
             }),
         )
     }

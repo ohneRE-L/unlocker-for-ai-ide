@@ -6,7 +6,6 @@ use antigravity_route::{
     session::{self, ClientProfile, LaunchOptions},
 };
 use clap::{Parser, Subcommand};
-use tokio::net::TcpListener;
 
 #[derive(Parser)]
 #[command(
@@ -105,9 +104,8 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match action {
         Action::Check => session::check(config, report).await,
         Action::Serve { port } => {
-            let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+            let listener = session::bind_proxy(port, &config).await?;
             let address = listener.local_addr()?;
-            session::check_proxy_loop(address, &config)?;
             println!("HTTP CONNECT: http://{address}");
             println!("PAC: http://{address}/proxy.pac");
             tokio::select! {
