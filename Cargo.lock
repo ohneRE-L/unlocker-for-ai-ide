@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "antigravity-route"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "clap",
  "eframe",

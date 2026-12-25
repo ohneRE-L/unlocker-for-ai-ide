@@ -22,7 +22,7 @@ mod desktop {
         self, Button, Color32, Context, FontDefinitions, FontFamily, Frame, Layout, Margin,
         RichText, ScrollArea, Stroke, TextEdit, Ui, ViewportCommand,
     };
-    use tokio::sync::{mpsc as async_mpsc, oneshot};
+    use tokio::sync::oneshot;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
     };
@@ -46,7 +46,6 @@ mod desktop {
 
     #[derive(Clone, Copy)]
     enum Operation {
-        Launch,
         Background,
         Check,
         Demo,
@@ -56,10 +55,7 @@ mod desktop {
 
     impl Operation {
         fn can_stop(self) -> bool {
-            matches!(
-                self,
-                Self::Launch | Self::Background | Self::Check | Self::Demo
-            )
+            matches!(self, Self::Background | Self::Check | Self::Demo)
         }
     }
 
@@ -84,7 +80,6 @@ mod desktop {
     struct Worker {
         operation: Operation,
         stop: Option<oneshot::Sender<()>>,
-        launch_client: Option<async_mpsc::Sender<()>>,
         thread: thread::JoinHandle<()>,
     }
 
@@ -100,13 +95,10 @@ mod desktop {
         config: Option<Config>,
         profile: Option<Profile>,
         routes: Vec<String>,
-        client: ClientProfile,
         hide_passwords: bool,
         timeout_input: String,
-        app_path: String,
         hosts_text: String,
         check_host: String,
-        windows_proxy: bool,
         autostart: Autostart,
         status: &'static str,
         status_color: Color32,
@@ -120,7 +112,6 @@ mod desktop {
         sender: mpsc::Sender<Update>,
         receiver: mpsc::Receiver<Update>,
         closing: bool,
-        background_ready: bool,
         minimize_on_ready: bool,
     }
 
@@ -132,13 +123,10 @@ mod desktop {
                 config: None,
                 profile: None,
                 routes: vec!["direct".to_owned()],
-                client: ClientProfile::App,
                 hide_passwords: false,
                 timeout_input: "5".to_owned(),
-                app_path: String::new(),
                 hosts_text: String::new(),
                 check_host: String::new(),
-                windows_proxy: true,
                 autostart: system_proxy::autostart(),
                 status: "Готов к запуску",
                 status_color: GREEN,
@@ -152,7 +140,6 @@ mod desktop {
                 sender,
                 receiver,
                 closing: false,
-                background_ready: false,
                 minimize_on_ready: false,
             };
             match profile {
@@ -170,8 +157,6 @@ mod desktop {
                         .collect::<Vec<_>>()
                         .join("\n");
                     app.check_host = config.check_host.clone();
-                    app.windows_proxy = config.system_proxy;
-                    app.client = ClientProfile::parse_cli(&config.client).unwrap_or_default();
                     app.config = Some(config);
                 }
                 Err(error) => app.show_error(format!("Не удалось открыть настройки. {error}")),
@@ -198,8 +183,6 @@ mod desktop {
                 .map(str::to_owned)
                 .collect();
             config.check_host = self.check_host.trim().to_owned();
-            config.system_proxy = self.windows_proxy;
-            config.client = self.client.cli_name().to_owned();
             config.with_routes(&self.routes)
         }
 
@@ -228,7 +211,7 @@ mod desktop {
             };
             if matches!(
                 operation,
-                Operation::Launch | Operation::Background | Operation::Check | Operation::Demo
+                Operation::Background | Operation::Check | Operation::Demo
             ) {
                 self.journal.clear();
                 self.stats = Arc::new(RelayStats::default());
@@ -237,7 +220,6 @@ mod desktop {
                 self.copied_at = None;
             }
             self.status = match operation {
-                Operation::Launch => "Запускаю клиент",
                 Operation::Background => "Включаю обход",
                 Operation::Check => "Проверяю маршруты",
                 Operation::Demo => "Тест отказа",
@@ -246,39 +228,22 @@ mod desktop {
             };
             self.status_color = BLUE;
             let (stop, cancel) = oneshot::channel();
-            let (launch_client, launch_requests) = async_mpsc::channel(1);
             let updates = Arc::new(WorkerUpdates {
                 sender: self.sender.clone(),
                 ctx: ctx.clone(),
             });
-            let client = self.client;
-            let windows_proxy = self.windows_proxy;
             let stats = Arc::clone(&self.stats);
-            let app_override =
-                (!self.app_path.trim().is_empty()).then(|| PathBuf::from(self.app_path.trim()));
             let thread = thread::spawn(move || {
                 let log_updates = Arc::clone(&updates);
                 let report: Reporter = Arc::new(move |line| {
                     log_updates.send(Update::Line(line));
                 });
-                let result = run_operation(
-                    operation,
-                    config,
-                    client,
-                    app_override,
-                    windows_proxy,
-                    stats,
-                    report,
-                    cancel,
-                    launch_requests,
-                    &updates,
-                );
+                let result = run_operation(operation, config, stats, report, cancel, &updates);
                 updates.send(Update::Finished(result));
             });
             self.worker = Some(Worker {
                 operation,
                 stop: operation.can_stop().then_some(stop),
-                launch_client: matches!(operation, Operation::Background).then_some(launch_client),
                 thread,
             });
         }
@@ -355,7 +320,6 @@ mod desktop {
                     }
                     Update::BackgroundReady => {
                         if self.worker.as_ref().is_some_and(|worker| worker.stop.is_some()) {
-                            self.background_ready = true;
                             self.status = "Обход включён";
                             self.status_color = GREEN;
                             if self.minimize_on_ready {
@@ -365,7 +329,6 @@ mod desktop {
                         self.minimize_on_ready = false;
                     }
                     Update::Finished(result) => {
-                        self.background_ready = false;
                         self.minimize_on_ready = false;
                         if let Some(worker) = self.worker.take() {
                             let _ = worker.thread.join();
@@ -548,46 +511,6 @@ mod desktop {
                     ui.add_space(4.0);
 
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Клиент:").color(MUTED));
-                        let prev_client = self.client;
-                        egui::ComboBox::from_id_salt("client_profile")
-                            .selected_text(self.client.label())
-                            .show_ui(ui, |ui| {
-                                for profile in ClientProfile::ALL {
-                                    ui.selectable_value(&mut self.client, profile, profile.label());
-                                }
-                            });
-                        if self.client != prev_client
-                            && let (Some(config), Some(profile)) =
-                                (self.config.as_mut(), self.profile.as_ref())
-                        {
-                            config.client = self.client.cli_name().to_owned();
-                            if let Err(error) = profile.save(config) {
-                                self.show_error(format!(
-                                    "Не удалось сохранить настройки. {error}"
-                                ));
-                            }
-                        }
-                        ui.add_space(8.0);
-                        if ui
-                            .checkbox(
-                                &mut self.windows_proxy,
-                                RichText::new("Системный прокси для отдельного клиента").color(TEXT),
-                            )
-                            .on_hover_text("Влияет только на кнопку запуска одного клиента. «Запустить обход» всегда включает прокси для всех программ.")
-                            .changed()
-                        {
-                            if let (Some(config), Some(profile)) =
-                                (self.config.as_mut(), self.profile.as_ref())
-                            {
-                                config.system_proxy = self.windows_proxy;
-                                if let Err(error) = profile.save(config) {
-                                    self.show_error(format!(
-                                        "Не удалось сохранить настройки. {error}"
-                                    ));
-                                }
-                            }
-                        }
                         let modes = [
                             (Autostart::Off, "Выключен"),
                             (Autostart::Window, "Открывать окно"),
@@ -637,13 +560,6 @@ mod desktop {
                                     "antigravity.google",
                                 );
                             });
-                            ui.add_space(4.0);
-                            text_field(
-                                ui,
-                                "Свой путь к исполняемому файлу (пусто — автопоиск)",
-                                &mut self.app_path,
-                                "C:\\...\\Antigravity.exe",
-                            );
                             ui.add_space(4.0);
                             let label =
                                 ui.label(RichText::new("Разрешённые домены (hosts)").strong());
@@ -702,27 +618,6 @@ mod desktop {
                     .corner_radius(7);
                 if ui.add_enabled(can_start, check_button).clicked() {
                     self.start(ctx, Operation::Check);
-                }
-
-                let background_launcher = self.worker.as_ref().and_then(|worker| {
-                    if self.background_ready && worker.stop.is_some() {
-                        worker.launch_client.as_ref()
-                    } else {
-                        None
-                    }
-                });
-                let client_button =
-                    Button::new(format!("Запустить {}", self.client.label())).corner_radius(7);
-                if ui
-                    .add_enabled(can_start || background_launcher.is_some(), client_button)
-                    .on_hover_text("Дополнительно запускает выбранный клиент напрямую через прокси.")
-                    .clicked()
-                {
-                    if let Some(launch_client) = background_launcher {
-                        let _ = launch_client.try_send(());
-                    } else {
-                        self.start(ctx, Operation::Launch);
-                    }
                 }
 
                 if ui
@@ -1100,13 +995,9 @@ mod desktop {
     fn run_operation(
         operation: Operation,
         config: Arc<Config>,
-        client: ClientProfile,
-        app: Option<PathBuf>,
-        windows_proxy: bool,
         stats: Arc<RelayStats>,
         report: Reporter,
         cancel: oneshot::Receiver<()>,
-        mut launch_requests: async_mpsc::Receiver<()>,
         updates: &WorkerUpdates,
     ) -> Result<(), String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1133,38 +1024,25 @@ mod desktop {
                     let relay = antigravity_route::relay::serve_with_stats(
                         listener, config, true, stats, Arc::clone(&report),
                     );
-                    tokio::pin!(relay, stop);
-                    let result = loop {
-                        tokio::select! {
-                            biased;
-                            _ = &mut stop => {
-                                report("Обход остановлен.".into());
-                                break Ok(());
-                            }
-                            result = &mut relay => break result.map_err(|error| error.to_string()),
-                            request = launch_requests.recv() => {
-                                if request.is_none() {
-                                    break Ok(());
-                                }
-                                if let Err(error) = session::open_client_through_proxy(
-                                    app.clone(), client, address, &report,
-                                ).await {
-                                    report(format!("Ошибка запуска клиента. {error}"));
-                                }
-                            }
+                    let result = tokio::select! {
+                        biased;
+                        _ = stop => {
+                            report("Обход остановлен.".into());
+                            Ok(())
                         }
+                        result = relay => result.map_err(|error| error.to_string()),
                     };
                     let restore = session::restore_system_proxy(lease, &report)
                         .map_err(|error| error.to_string());
                     result.and(restore)
                 }
-                Operation::Launch | Operation::Demo => {
+                Operation::Demo => {
                     let options = LaunchOptions {
-                        app,
-                        client,
+                        app: None,
+                        client: ClientProfile::default(),
                         backend_proxy: true,
-                        system_proxy: windows_proxy,
-                        demo: matches!(operation, Operation::Demo),
+                        system_proxy: false,
+                        demo: true,
                         stats: Some(stats),
                     };
                     session::launch(config, options, report, stop)
