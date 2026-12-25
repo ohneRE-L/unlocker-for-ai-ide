@@ -19,7 +19,7 @@ use crate::config::{Config, Route, connect_target, hostname, split_http_proxy, s
 
 const HEADER_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_HEADER: usize = 16 * 1024;
-const MAX_CONNECTIONS: usize = 64;
+const MAX_CONNECTIONS: usize = 512;
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 
 pub type Reporter = Arc<dyn Fn(String) + Send + Sync>;
@@ -217,7 +217,7 @@ async fn handle(
                     )
                     .await;
                 };
-                let Some(host) = hostname(host).filter(|_| port == "443") else {
+                let Some(host) = direct_host(host).filter(|_| port == "443") else {
                     return reply(
                         &mut client,
                         "403 Forbidden",
@@ -307,9 +307,24 @@ async fn pick_route(
     None
 }
 
+fn direct_host(host: &str) -> Option<String> {
+    hostname(host).or_else(|| {
+        let inner = host.strip_prefix('[')?.strip_suffix(']')?;
+        inner.parse::<std::net::Ipv6Addr>().ok()?;
+        Some(inner.to_owned())
+    })
+}
+
 async fn connect(host: &str, route: &Route) -> io::Result<BufReader<TcpStream>> {
     match route {
-        Route::Direct => Ok(BufReader::new(TcpStream::connect((host, 443)).await?)),
+        Route::Direct => {
+            let stream = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+                TcpStream::connect(SocketAddr::new(ip, 443)).await?
+            } else {
+                TcpStream::connect((host, 443)).await?
+            };
+            Ok(BufReader::new(stream))
+        }
         Route::HttpProxy { address } => {
             let (endpoint, auth) = split_http_proxy(address)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "некорректный адрес HTTP-прокси"))?;
@@ -642,6 +657,17 @@ mod tests {
         stream.read_exact(&mut pong).await.unwrap();
         assert_eq!(&pong, b"pong");
         socks_task.await.unwrap();
+    }
+
+    #[test]
+    fn direct_host_accepts_hostnames_and_bracketed_ipv6() {
+        assert_eq!(direct_host("Example.COM").as_deref(), Some("example.com"));
+        assert_eq!(
+            direct_host("[2001:4860:4860::8888]").as_deref(),
+            Some("2001:4860:4860::8888")
+        );
+        assert!(direct_host("[not-ipv6]").is_none());
+        assert!(direct_host("bad host").is_none());
     }
 
     #[tokio::test]

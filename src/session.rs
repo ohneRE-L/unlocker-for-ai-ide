@@ -134,23 +134,11 @@ pub async fn launch(
     };
     let listener = bind_proxy(0, &config).await?;
     let address = listener.local_addr()?;
-    #[cfg(windows)]
-    let lease = if system_proxy {
-        Some(crate::system_proxy::Lease::activate(address)?)
-    } else {
-        None
-    };
-    #[cfg(not(windows))]
-    if system_proxy {
-        return Err(io::Error::other("Системный режим доступен в Windows."));
-    }
+    let lease = activate_system_proxy(system_proxy, address, &report)?;
 
     let mut child = spawn_client(app, client, address, backend_proxy || system_proxy, &report)?;
     if backend_proxy || system_proxy {
         report("Прокси задан для сетевого процесса Antigravity на время сеанса.".into());
-    }
-    if system_proxy {
-        report("Системный HTTPS-прокси Windows включён на время сеанса.".into());
     }
 
     let result = tokio::select! {
@@ -167,12 +155,53 @@ pub async fn launch(
             }
         }
     };
+    let restore = restore_system_proxy(lease, &report);
+    result.and(restore)
+}
+
+#[cfg(windows)]
+pub type SystemProxyLease = crate::system_proxy::Lease;
+#[cfg(not(windows))]
+pub type SystemProxyLease = ();
+
+pub fn activate_system_proxy(
+    enabled: bool,
+    address: SocketAddr,
+    report: &Reporter,
+) -> io::Result<Option<SystemProxyLease>> {
+    if !enabled {
+        return Ok(None);
+    }
+    #[cfg(windows)]
+    {
+        let lease = crate::system_proxy::Lease::activate(address)?;
+        report("Системный HTTPS-прокси Windows включён для всех программ.".into());
+        if lease.env_enabled() {
+            report("Переменные HTTPS_PROXY и NO_PROXY заданы для новых процессов.".into());
+        } else {
+            report(
+                "Переменная HTTPS_PROXY уже задана пользователем и оставлена без изменений."
+                    .into(),
+            );
+        }
+        Ok(Some(lease))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (address, report);
+        Err(io::Error::other("Системный режим доступен в Windows."))
+    }
+}
+
+pub fn restore_system_proxy(lease: Option<SystemProxyLease>, report: &Reporter) -> io::Result<()> {
     #[cfg(windows)]
     if let Some(lease) = lease {
         lease.restore()?;
         report("Настройки HTTPS-прокси Windows восстановлены.".into());
     }
-    result
+    #[cfg(not(windows))]
+    let _ = (lease, report);
+    Ok(())
 }
 
 pub async fn bind_proxy(port: u16, config: &Config) -> io::Result<TcpListener> {

@@ -238,7 +238,7 @@ mod desktop {
             }
             self.status = match operation {
                 Operation::Launch => "Запускаю клиент",
-                Operation::Background => "Запускаю фоновый прокси",
+                Operation::Background => "Включаю обход",
                 Operation::Check => "Проверяю маршруты",
                 Operation::Demo => "Тест отказа",
                 Operation::FlushDns => "Сбрасываю DNS",
@@ -356,7 +356,7 @@ mod desktop {
                     Update::BackgroundReady => {
                         if self.worker.as_ref().is_some_and(|worker| worker.stop.is_some()) {
                             self.background_ready = true;
-                            self.status = "Фоновый прокси работает";
+                            self.status = "Обход включён";
                             self.status_color = GREEN;
                             if self.minimize_on_ready {
                                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
@@ -408,9 +408,11 @@ mod desktop {
                         badge(ui, concat!("v", env!("CARGO_PKG_VERSION")), DIM);
                     });
                     ui.label(
-                        RichText::new("Локальная маршрутизация HTTPS с резервированием")
-                            .size(13.0)
-                            .color(MUTED),
+                        RichText::new(
+                            "Обход для всех программ через HTTP/SOCKS5-маршруты с резервированием",
+                        )
+                        .size(13.0)
+                        .color(MUTED),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
@@ -570,8 +572,9 @@ mod desktop {
                         if ui
                             .checkbox(
                                 &mut self.windows_proxy,
-                                RichText::new("Системный прокси Windows").color(TEXT),
+                                RichText::new("Системный прокси для отдельного клиента").color(TEXT),
                             )
+                            .on_hover_text("Влияет только на кнопку запуска одного клиента. «Запустить обход» всегда включает прокси для всех программ.")
                             .changed()
                         {
                             if let (Some(config), Some(profile)) =
@@ -588,7 +591,7 @@ mod desktop {
                         let modes = [
                             (Autostart::Off, "Выключен"),
                             (Autostart::Window, "Открывать окно"),
-                            (Autostart::Background, "Запускать прокси"),
+                            (Autostart::Background, "Включать обход"),
                         ];
                         let previous = self.autostart;
                         ui.label(RichText::new("При входе в Windows").color(MUTED));
@@ -596,7 +599,7 @@ mod desktop {
                             .selected_text(match previous {
                                 Autostart::Off => "Выключен",
                                 Autostart::Window => "Открывать окно",
-                                Autostart::Background => "Запускать прокси",
+                                Autostart::Background => "Включать обход",
                             })
                             .show_ui(ui, |ui| {
                                 for (mode, label) in modes {
@@ -658,30 +661,20 @@ mod desktop {
 
         fn actions_bar(&mut self, ctx: &Context, ui: &mut Ui, can_start: bool) {
             ui.horizontal_wrapped(|ui| {
-                let start_button = Button::new(
-                    RichText::new(format!("  Запустить {}  ", self.client.label()))
+                let start_all_button = Button::new(
+                    RichText::new("  Запустить обход  ")
                         .color(BLUE_DARK)
                         .strong(),
                 )
                 .fill(BLUE)
                 .min_size(egui::vec2(0.0, 40.0))
                 .corner_radius(7);
-                let background_launcher = self.worker.as_ref().and_then(|worker| {
-                    if self.background_ready && worker.stop.is_some() {
-                        worker.launch_client.as_ref()
-                    } else {
-                        None
-                    }
-                });
                 if ui
-                    .add_enabled(can_start || background_launcher.is_some(), start_button)
+                    .add_enabled(can_start, start_all_button)
+                    .on_hover_text("Включает прокси для всех программ на 127.0.0.1:53141. Домены из списка идут через маршруты, остальные — напрямую.")
                     .clicked()
                 {
-                    if let Some(launch_client) = background_launcher {
-                        let _ = launch_client.try_send(());
-                    } else {
-                        self.start(ctx, Operation::Launch);
-                    }
+                    self.start(ctx, Operation::Background);
                 }
 
                 let stoppable = self
@@ -711,6 +704,27 @@ mod desktop {
                     self.start(ctx, Operation::Check);
                 }
 
+                let background_launcher = self.worker.as_ref().and_then(|worker| {
+                    if self.background_ready && worker.stop.is_some() {
+                        worker.launch_client.as_ref()
+                    } else {
+                        None
+                    }
+                });
+                let client_button =
+                    Button::new(format!("Запустить {}", self.client.label())).corner_radius(7);
+                if ui
+                    .add_enabled(can_start || background_launcher.is_some(), client_button)
+                    .on_hover_text("Дополнительно запускает выбранный клиент напрямую через прокси.")
+                    .clicked()
+                {
+                    if let Some(launch_client) = background_launcher {
+                        let _ = launch_client.try_send(());
+                    } else {
+                        self.start(ctx, Operation::Launch);
+                    }
+                }
+
                 if ui
                     .add_enabled(can_start, Button::new("Сбросить DNS").corner_radius(7))
                     .on_hover_text("Выполнить ipconfig /flushdns")
@@ -736,13 +750,6 @@ mod desktop {
                     .clicked()
                 {
                     self.start(ctx, Operation::Demo);
-                }
-                if ui
-                    .add_enabled(can_start, Button::new("Фоновый прокси").corner_radius(7))
-                    .on_hover_text("Запустить локальный прокси отдельно от клиента. Сверните окно, чтобы оставить прокси включённым.")
-                    .clicked()
-                {
-                    self.start(ctx, Operation::Background);
                 }
             });
         }
@@ -1118,23 +1125,26 @@ mod desktop {
                             "Не удалось открыть 127.0.0.1:{BACKGROUND_PROXY_PORT}. {error}"
                         ))?;
                     let address = listener.local_addr().map_err(|error| error.to_string())?;
-                    report(format!("Фоновый HTTP CONNECT: http://{address}"));
+                    let lease = session::activate_system_proxy(true, address, &report)
+                        .map_err(|error| error.to_string())?;
+                    report(format!("Обход включён для всех программ: http://{address}"));
+                    report("Домены из списка идут через маршруты, остальные — напрямую.".into());
                     updates.send(Update::BackgroundReady);
                     let relay = antigravity_route::relay::serve_with_stats(
-                        listener, config, false, stats, Arc::clone(&report),
+                        listener, config, true, stats, Arc::clone(&report),
                     );
                     tokio::pin!(relay, stop);
-                    loop {
+                    let result = loop {
                         tokio::select! {
                             biased;
                             _ = &mut stop => {
-                                report("Фоновый прокси остановлен.".into());
-                                return Ok(());
+                                report("Обход остановлен.".into());
+                                break Ok(());
                             }
-                            result = &mut relay => return result.map_err(|error| error.to_string()),
+                            result = &mut relay => break result.map_err(|error| error.to_string()),
                             request = launch_requests.recv() => {
                                 if request.is_none() {
-                                    return Ok(());
+                                    break Ok(());
                                 }
                                 if let Err(error) = session::open_client_through_proxy(
                                     app.clone(), client, address, &report,
@@ -1143,7 +1153,10 @@ mod desktop {
                                 }
                             }
                         }
-                    }
+                    };
+                    let restore = session::restore_system_proxy(lease, &report)
+                        .map_err(|error| error.to_string());
+                    result.and(restore)
                 }
                 Operation::Launch | Operation::Demo => {
                     let options = LaunchOptions {

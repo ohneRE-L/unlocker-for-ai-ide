@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(
     version,
-    about = "Локальная маршрутизация HTTPS для Google Antigravity App"
+    about = "Локальная маршрутизация HTTPS для всех программ и AI-клиентов"
 )]
 struct Cli {
     #[arg(long, global = true)]
@@ -49,10 +49,13 @@ enum Action {
     FlushDns,
     /// Проверить наличие новой версии на GitHub.
     CheckUpdate,
-    /// Запустить прокси без Antigravity.
+    /// Запустить прокси для всех программ (без запуска отдельного клиента).
     Serve {
         #[arg(long, default_value_t = 0)]
         port: u16,
+        /// Временно включить системный HTTPS-прокси и переменные окружения Windows.
+        #[arg(long)]
+        system_proxy: bool,
     },
     #[cfg(windows)]
     /// Восстановить настройки Windows после аварийного завершения.
@@ -68,12 +71,9 @@ async fn main() {
 }
 
 async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let action = cli.command.unwrap_or(Action::Launch {
-        app: None,
-        client: "app".to_owned(),
-        backend_proxy: false,
-        system_proxy: false,
-        demo: false,
+    let action = cli.command.unwrap_or(Action::Serve {
+        port: session::BACKGROUND_PROXY_PORT,
+        system_proxy: cfg!(windows),
     });
     #[cfg(windows)]
     if matches!(action, Action::RestoreProxy) {
@@ -114,15 +114,21 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
             Ok(())
         }
-        Action::Serve { port } => {
+        Action::Serve { port, system_proxy } => {
             let listener = session::bind_proxy(port, &config).await?;
             let address = listener.local_addr()?;
+            let lease = session::activate_system_proxy(system_proxy, address, &report)?;
             println!("HTTP CONNECT: http://{address}");
             println!("PAC: http://{address}/proxy.pac");
-            tokio::select! {
-                result = relay::serve(listener, Arc::new(config), false, report) => result?,
-                result = tokio::signal::ctrl_c() => result?,
+            if system_proxy {
+                println!("Домены из списка идут через маршруты, остальные — напрямую.");
             }
+            let result = tokio::select! {
+                result = relay::serve(listener, Arc::new(config), system_proxy, report.clone()) => result,
+                result = tokio::signal::ctrl_c() => result,
+            };
+            let restore = session::restore_system_proxy(lease, &report);
+            result.and(restore)?;
             Ok(())
         }
         Action::Launch {
